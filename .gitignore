@@ -1,0 +1,9 @@
+.DS_Store
+/.build
+/.swiftpm
+/dist
+/firmware
+/.signing.local
+diag_output.txt
+alert_test_output.txt
+*.xcuserstate
