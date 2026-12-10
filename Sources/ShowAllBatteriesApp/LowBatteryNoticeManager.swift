@@ -59,7 +59,7 @@ struct LowBatteryNoticeView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(alert.device.name)
+                        Text(alert.device.displayName)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(palette.textPrimary)
                             .lineLimit(1)

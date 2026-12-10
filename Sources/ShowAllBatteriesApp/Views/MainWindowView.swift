@@ -309,6 +309,15 @@ struct MainWindowView: View {
                 Spacer()
 
                 Button {
+                    store.setShowRecentlyInactiveDevices(!store.settings.showRecentlyInactiveDevices)
+                } label: {
+                    Text("Show Inactive")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .buttonStyle(FluentActionButtonStyle(palette: palette, isAccent: store.settings.showRecentlyInactiveDevices))
+                .help("Show recently disconnected or sleeping devices (seen in the last 7 days) with last-known battery")
+
+                Button {
                     store.togglePreviewMode()
                 } label: {
                     Text("Preview States")
@@ -338,8 +347,9 @@ struct MainWindowView: View {
             }
 
             // Card Grid or Empty State
-            let devices = store.displayedDevices
-            if devices.isEmpty {
+            let activeDevices = store.displayedActiveDevices
+            let inactiveDevices = store.displayedInactiveDevices
+            if activeDevices.isEmpty && inactiveDevices.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "wave.3.right.circle")
                         .font(.system(size: 38, weight: .light))
@@ -357,16 +367,64 @@ struct MainWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    CenteredWrappingLayout(itemSpacing: 18, lineSpacing: 18) {
-                        ForEach(devices) { dev in
-                            DeviceCardView(
-                                device: dev,
-                                lowThreshold: store.settings.gentleThresholdPercent,
-                                criticalThreshold: store.settings.criticalThresholdPercent,
-                                animatePulse: store.shouldAnimateChargingPulse
-                            ) {
-                                store.openDeviceDetail(dev)
+                    VStack(spacing: 0) {
+                        if !activeDevices.isEmpty {
+                            CenteredWrappingLayout(itemSpacing: 18, lineSpacing: 18) {
+                                ForEach(activeDevices) { dev in
+                                    DeviceCardView(
+                                        device: dev,
+                                        lowThreshold: store.settings.gentleThresholdPercent,
+                                        criticalThreshold: store.settings.criticalThresholdPercent,
+                                        animatePulse: store.shouldAnimateChargingPulse
+                                    ) {
+                                        store.openDeviceDetail(dev)
+                                    }
+                                }
                             }
+                        }
+
+                        if !inactiveDevices.isEmpty {
+                            VStack(spacing: 12) {
+                                HStack(spacing: 10) {
+                                    Text(store.settings.showRecentlyInactiveDevices ? "RECENTLY INACTIVE" : "INACTIVE / ASLEEP")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.textTertiary)
+                                        .tracking(0.5)
+
+                                    Text("\(inactiveDevices.count)")
+                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(palette.textSecondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                .fill(palette.controlFill)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                        .strokeBorder(palette.controlBorder, lineWidth: 1)
+                                                )
+                                        )
+
+                                    Rectangle()
+                                        .fill(palette.divider)
+                                        .frame(height: 1)
+                                }
+                                .padding(.horizontal, 8)
+
+                                CenteredWrappingLayout(itemSpacing: 18, lineSpacing: 18) {
+                                    ForEach(inactiveDevices) { dev in
+                                        DeviceCardView(
+                                            device: dev,
+                                            lowThreshold: store.settings.gentleThresholdPercent,
+                                            criticalThreshold: store.settings.criticalThresholdPercent,
+                                            animatePulse: false
+                                        ) {
+                                            store.openDeviceDetail(dev)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, activeDevices.isEmpty ? 0 : 22)
                         }
                     }
                     .padding(.horizontal, 24)
@@ -464,7 +522,7 @@ private struct NavDeviceItemRow: View {
                     .fill(dotColor)
                     .frame(width: 6.5, height: 6.5)
 
-                Text(device.name)
+                Text(device.displayName)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(device.isInactive ? palette.textInactive : palette.textPrimary)
                     .lineLimit(1)

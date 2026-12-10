@@ -8,6 +8,7 @@ import ShowAllBatteriesCore
 /// with automatic adaptation to light and dark macOS menu bars:
 ///   - `retroCells`: Thin-stroke open horizontal battery shell + 4 wide-gap 1980s Google rainbow vertical bars
 ///   - `fluentSpectrum`: Thin-stroke pill-rounded capsule + smooth 4-color Google rainbow live fill
+///   - `monochromeCells`: Pure monochrome 4-bar cells adapting cleanly to light and dark macOS menu bars
 ///   - `classicRainbow`: Original full-color Google rainbow app icon with sleek live level bar underneath
 @MainActor
 final class TrayIconRenderer {
@@ -128,6 +129,12 @@ final class TrayIconRenderer {
             let charging = !state.isStaticDefault && state.anyCharging
             drawFluentSpectrum(ctx: cg, fillPercent: fillPct, tier: tier, anyCharging: charging, isLightMenuBar: state.isLightMenuBar)
 
+        case .monochromeCells:
+            let fillPct = state.isStaticDefault ? 100 : state.fillBucket
+            let tier: TrayAlertTier = state.isStaticDefault ? .normal : state.tier
+            let charging = !state.isStaticDefault && state.anyCharging
+            drawMonochromeCells(ctx: cg, fillPercent: fillPct, tier: tier, anyCharging: charging, isLightMenuBar: state.isLightMenuBar)
+
         case .retroCells:
             let fillPct = state.isStaticDefault ? 100 : state.fillBucket
             let tier: TrayAlertTier = state.isStaticDefault ? .normal : state.tier
@@ -139,6 +146,67 @@ final class TrayIconRenderer {
         let rep = NSBitmapImageRep(cgImage: cgImage)
         rep.size = pointSize
         return rep
+    }
+
+    /// Monochrome Cells: macOS-native single-color shell, terminal nub, and 4 vertical cells.
+    /// Automatically adapts between Dark (white) and Light (charcoal) menu bars while staying
+    /// pure monochrome at normal levels with a charging bolt or subtle Low/Critical dot.
+    private func drawMonochromeCells(
+        ctx: CGContext,
+        fillPercent: Int,
+        tier: TrayAlertTier,
+        anyCharging: Bool,
+        isLightMenuBar: Bool
+    ) {
+        let ink = isLightMenuBar
+            ? CGColor(srgbRed: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1F / 255.0, alpha: 1)
+            : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        let cutout = isLightMenuBar
+            ? CGColor(srgbRed: 0xEB / 255.0, green: 0xF0 / 255.0, blue: 0xF7 / 255.0, alpha: 1)
+            : CGColor(srgbRed: 0x1C / 255.0, green: 0x1E / 255.0, blue: 0x26 / 255.0, alpha: 1)
+        let emptyCell = isLightMenuBar
+            ? CGColor(srgbRed: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1F / 255.0, alpha: 30.0 / 255.0)
+            : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 34.0 / 255.0)
+
+        let shellRect = CGRect(x: 1.5, y: 9.2, width: 25.4, height: 13.6)
+        let xs: [CGFloat] = [3.8, 9.5, 15.2, 20.9]
+        let cellY: CGFloat = 11.4
+        let cellW: CGFloat = 3.6
+        let cellH: CGFloat = 9.2
+
+        let clampedPct = min(max(fillPercent, 0), 100)
+        for i in 0..<4 {
+            let cellStart = Double(i) * 25.0
+            let cellFrac = min(max((Double(clampedPct) - cellStart) / 25.0, 0.0), 1.0)
+            let filled = cellFrac >= 0.35 || (i == 0 && clampedPct > 0)
+
+            let cellPath = CGPath(
+                roundedRect: CGRect(x: xs[i], y: cellY, width: cellW, height: cellH),
+                cornerWidth: 0.9,
+                cornerHeight: 0.9,
+                transform: nil
+            )
+            ctx.setFillColor(filled ? ink : emptyCell)
+            ctx.addPath(cellPath)
+            ctx.fillPath()
+        }
+
+        let shellPath = CGPath(roundedRect: shellRect, cornerWidth: 3.2, cornerHeight: 3.2, transform: nil)
+        ctx.setStrokeColor(ink)
+        ctx.setLineWidth(Self.fluentStrokeWidth)
+        ctx.addPath(shellPath)
+        ctx.strokePath()
+
+        let nubPath = CGPath(roundedRect: CGRect(x: 28.1, y: 13.2, width: 2.0, height: 5.6), cornerWidth: 1.0, cornerHeight: 1.0, transform: nil)
+        ctx.setFillColor(ink)
+        ctx.addPath(nubPath)
+        ctx.fillPath()
+
+        if anyCharging {
+            drawChargingBolt(ctx: ctx, fill: ink, outline: cutout, centerY: 16.0)
+        } else if tier == .low || tier == .critical {
+            drawAlertDot(ctx: ctx, dotColor: tier == .critical ? Self.criticalRed : Self.lowAmber, haloColor: cutout, cx: 26.6, cy: 8.2)
+        }
     }
 
     /// Retro Cells: sleek 13.6px transparent horizontal housing with thin single stroke

@@ -92,14 +92,15 @@ enum ScreenshotCaptureRunner {
             MainWindowView(store: store, reserveTrafficLightsSpace: false)
         }
 
-        // 2. Preview states (Dark & Light)
+        // 2. Preview states (Dark & Light, showing Recently Inactive section)
         store.isPreviewMode = true
+        store.settings.showRecentlyInactiveDevices = true
         store.previewDevices = PreviewDevices.makeAll()
         store.route = .dashboard
-        save("preview_states", size: windowSize, colorScheme: .dark) {
+        save("preview_states", size: CGSize(width: 1220, height: 920), colorScheme: .dark) {
             MainWindowView(store: store, reserveTrafficLightsSpace: false)
         }
-        save("preview_states_light", size: windowSize, colorScheme: .light) {
+        save("preview_states_light", size: CGSize(width: 1220, height: 920), colorScheme: .light) {
             MainWindowView(store: store, reserveTrafficLightsSpace: false)
         }
 
@@ -124,9 +125,10 @@ enum ScreenshotCaptureRunner {
             }
         }
 
-        // 4. Settings view (with tray icon style picker)
+        // 4. Settings view (with 4-card tray icon style picker & Inline Battery Strip card)
+        store.settings.inlineBatteryStripEnabled = true
         store.route = .settings
-        save("settings_view", size: CGSize(width: 1220, height: 1280), colorScheme: .dark) {
+        save("settings_view", size: CGSize(width: 1220, height: 1540), colorScheme: .dark) {
             MainWindowView(store: store, reserveTrafficLightsSpace: false)
         }
 
@@ -139,6 +141,9 @@ enum ScreenshotCaptureRunner {
             ("tray_spectrum_dark", .fluentSpectrum, 75, .normal, false, false),
             ("tray_spectrum_charging", .fluentSpectrum, 75, .normal, true, false),
             ("tray_spectrum_critical_light", .fluentSpectrum, 8, .critical, false, true),
+            ("tray_monochrome_dark", .monochromeCells, 75, .normal, false, false),
+            ("tray_monochrome_light", .monochromeCells, 75, .normal, false, true),
+            ("tray_monochrome_charging", .monochromeCells, 50, .normal, true, false),
             ("tray_classic_dark", .classicRainbow, 75, .normal, false, false)
         ]
         for (name, style, pct, tier, chg, lightBar) in traySamples {
@@ -153,6 +158,36 @@ enum ScreenshotCaptureRunner {
             if let png = rep.representation(using: .png, properties: [:]) {
                 try? png.write(to: outURL.appendingPathComponent("\(name).png"))
                 savedCount += 1
+            }
+        }
+
+        // 4c. Glanceable Inline Battery Strip renders (Dark & Light)
+        let stripBuilt = InlineBatteryStripContentView.buildItems(
+            from: preview,
+            lowThreshold: store.settings.gentleThresholdPercent,
+            criticalThreshold: store.settings.criticalThresholdPercent,
+            excludeMacBattery: false
+        )
+        save("inline_strip_dark", size: CGSize(width: 440, height: 46), colorScheme: .dark) {
+            ZStack {
+                Color(hex: 0x14171F)
+                InlineBatteryStripContentView(
+                    items: stripBuilt.items,
+                    totalActiveCount: stripBuilt.totalActiveCount,
+                    isLightMenuBar: false,
+                    isHovered: false
+                )
+            }
+        }
+        save("inline_strip_light", size: CGSize(width: 440, height: 46), colorScheme: .light) {
+            ZStack {
+                Color(hex: 0xE6ECF5)
+                InlineBatteryStripContentView(
+                    items: stripBuilt.items,
+                    totalActiveCount: stripBuilt.totalActiveCount,
+                    isLightMenuBar: true,
+                    isHovered: false
+                )
             }
         }
 

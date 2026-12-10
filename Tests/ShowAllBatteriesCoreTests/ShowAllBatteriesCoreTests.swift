@@ -1444,4 +1444,251 @@ struct ShowAllBatteriesCoreTests {
             #expect(macOnly.isStaticDefault && !macOnly.anyCharging && macOnly.style == style)
         }
     }
+
+    @Test("Sleep gaps persist, split discharge segments in O(N+G), and wake coalesces hotplug bursts")
+    func sleepGapContinuityAndWakeCoalescing() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sab-sleep-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let svc = BatteryHistoryService(persistToDisk: true, customFileURL: tmp)
+        let t0 = Date(timeIntervalSince1970: 1_760_600_000)
+        let dev = DeviceInfo(id: "logi:mx4", name: "MX Master 4", category: .mouse, state: .connected, batteryPercent: 90)
+
+        // Active discharge before sleep: 90% -> 86% over 2 hours (2.0%/hr)
+        svc.recordReading(for: DeviceInfo(id: dev.id, name: dev.name, state: .connected, batteryPercent: 90), utcNow: t0)
+        svc.recordReading(for: DeviceInfo(id: dev.id, name: dev.name, state: .connected, batteryPercent: 86), utcNow: t0.addingTimeInterval(2 * 3600))
+
+        // 10-hour Mac sleep gap (duplicate suspend/resume calls are idempotent; <30s ignored)
+        svc.recordSystemSuspend(utcNow: t0.addingTimeInterval(2.1 * 3600))
+        svc.recordSystemSuspend(utcNow: t0.addingTimeInterval(2.5 * 3600)) // keeps earliest
+        svc.recordSystemResume(utcNow: t0.addingTimeInterval(12.1 * 3600))
+        svc.recordSystemResume(utcNow: t0.addingTimeInterval(12.2 * 3600)) // idempotent duplicate
+
+        // Brief 10s sleep ignored
+        svc.recordSystemSuspend(utcNow: t0.addingTimeInterval(12.3 * 3600))
+        svc.recordSystemResume(utcNow: t0.addingTimeInterval(12.3 * 3600 + 10))
+
+        // Post-wake immediate reading at same 86% anchors a fresh post-wake sample!
+        svc.recordReading(for: DeviceInfo(id: dev.id, name: dev.name, state: .connected, batteryPercent: 86), utcNow: t0.addingTimeInterval(12.2 * 3600))
+        // Post-wake active discharge: 86% -> 82% over 2 hours (2.0%/hr)
+        let insights = svc.recordReading(for: DeviceInfo(id: dev.id, name: dev.name, state: .connected, batteryPercent: 82), utcNow: t0.addingTimeInterval(14.2 * 3600))
+        svc.flush()
+
+        // Without sleep-gap splitting, 8% drop over 14.2h would look like ~0.56%/hr; with sleep gap split it stays ~2.0%/hr!
+        #expect(insights.drainPercentPerHour != nil)
+        #expect(abs((insights.drainPercentPerHour ?? 0) - 2.0) < 0.15)
+
+        // Reload from disk and verify sleep gap persisted cleanly
+        let reloaded = BatteryHistoryService(persistToDisk: true, customFileURL: tmp)
+        let gaps = reloaded.getSleepGaps(utcNow: t0.addingTimeInterval(14.5 * 3600))
+        #expect(gaps.count == 1)
+        #expect(abs(gaps[0].duration - 10 * 3600) < 1.0)
+        #expect(reloaded.getSamples(for: dev, range: .hours24, utcNow: t0.addingTimeInterval(14.5 * 3600)).count == 4)
+
+        // Verify DeviceMonitorService coalesces duplicate wake + hotplug bursts into a SINGLE scan
+        final class CountingProvider: DeviceProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            var count: Int { lock.withLock { _count } }
+            func pollDevices() async -> [DeviceInfo] {
+                lock.withLock { _count += 1 }
+                return [DeviceInfo(id: "logi:mx4", name: "MX Master 4", state: .connected, batteryPercent: 80)]
+            }
+        }
+
+        let counter = CountingProvider()
+        let monitor = DeviceMonitorService(
+            providers: [counter],
+            historyService: BatteryHistoryService(persistToDisk: false),
+            wakeRefreshDelay: 0.08
+        )
+        defer { monitor.stop() }
+
+        monitor.notifySystemSuspend(nowUtc: t0)
+        #expect(monitor.isSuspended)
+        monitor.notifySystemResume(nowUtc: t0.addingTimeInterval(600))
+        monitor.notifySystemResume(nowUtc: t0.addingTimeInterval(601)) // duplicate wake
+        monitor.notifyHardwareChanged() // absorbed USB/BT hotplug burst
+        monitor.notifyHardwareChanged()
+
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(!monitor.isSuspended)
+        #expect(counter.count == 1, "Expected 1 coalesced wake scan, got \(counter.count)")
+    }
+
+    @Test("Custom device aliases normalize, persist, keep hardware canonical key, and show in tray tooltip")
+    func customDeviceAliasesNormalizationAndPropagation() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sab-alias-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        #expect(AppSettings.normalizeAlias("   ") == nil)
+        #expect(AppSettings.normalizeAlias("  Desk\t\n  Mouse  ") == "Desk Mouse")
+        let overLong = String(repeating: "A", count: 60)
+        #expect(AppSettings.normalizeAlias(overLong)?.count == AppSettings.maxDeviceAliasLength)
+
+        var settings = AppSettings.createDefaults()
+        let key = DeviceKeyNormalizer.canonicalDeviceKey(for: DeviceInfo(id: "logi:mx4", name: "MX Master 4"))
+        let aliasChanged = settings.setDeviceAlias("  Work   Mouse  ", for: key)
+        #expect(aliasChanged)
+        #expect(settings.getDeviceAlias(for: key.uppercased()) == "Work Mouse")
+
+        let svc = SettingsService(customFileURL: tmp)
+        #expect(svc.save(settings))
+        let loaded = svc.load()
+        #expect(loaded.getDeviceAlias(for: key) == "Work Mouse")
+
+        // Alias equal to hardware name is ignored cleanly
+        let sameNameDev = DeviceInfo(id: "logi:mx4", name: "MX Master 4", customAlias: "MX Master 4", state: .connected, batteryPercent: 75)
+        #expect(!sameNameDev.hasCustomAlias && sameNameDev.displayName == "MX Master 4")
+
+        // Live monitor propagation without altering hardwareName or canonical key
+        let provider = SimulatedDeviceProvider()
+        provider.set([DeviceInfo(id: "logi:mx4", name: "MX Master 4", brand: "Logitech", category: .mouse, state: .connected, batteryPercent: 72)])
+        let monitor = DeviceMonitorService(
+            providers: [provider],
+            historyService: BatteryHistoryService(persistToDisk: false)
+        )
+        defer { monitor.stop() }
+
+        _ = await monitor.refreshNow()
+        monitor.applyCustomAliases([key: "Office Mouse"])
+        let updated = monitor.devices
+        #expect(updated.count == 1)
+        #expect(updated[0].displayName == "Office Mouse")
+        #expect(updated[0].hardwareName == "MX Master 4")
+        #expect(DeviceKeyNormalizer.canonicalDeviceKey(for: updated[0]) == key)
+        #expect(TrayIconState.formatTooltip(devices: updated) == "Office Mouse: 72%")
+
+        // Long custom alias truncates cleanly at 13 chars + ellipsis in compact menu bar tooltip
+        monitor.applyCustomAliases([key: "Super Long Custom Mouse Alias"])
+        #expect(TrayIconState.formatTooltip(devices: monitor.devices) == "Super Long Cu…: 72%")
+    }
+
+    @Test("Show Recently Inactive hydrates 7-day snapshots + legacy history while keeping alerts & tray active-only")
+    func recentlyInactiveSevenDayHydrationAndGuardrails() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sab-recent-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let now = Date(timeIntervalSince1970: 1_761_000_000)
+        let hist = BatteryHistoryService(persistToDisk: true, customFileURL: tmp)
+
+        // Device seen 2 days ago (within 7-day window) with low 5% battery
+        let recentAirPods = DeviceInfo(
+            id: "bt:airpods_pro",
+            name: "AirPods Pro 3",
+            brand: "Apple",
+            category: .headphones,
+            state: .connected,
+            batteryPercent: 5,
+            leftBatteryPercent: 5,
+            rightBatteryPercent: 10,
+            caseBatteryPercent: 60,
+            connectionType: .bluetooth,
+            connectionLabel: "Bluetooth",
+            iconKey: "airpods_pro_3",
+            sortPriority: 42
+        )
+        hist.recordReading(for: recentAirPods, utcNow: now.addingTimeInterval(-2 * 86400))
+
+        // Ancient device seen 10 days ago (outside 7-day window)
+        let oldMouse = DeviceInfo(
+            id: "bt:old_mouse",
+            name: "Old Travel Mouse",
+            brand: "Logitech",
+            category: .mouse,
+            state: .connected,
+            batteryPercent: 40,
+            connectionType: .bluetooth,
+            connectionLabel: "Bluetooth"
+        )
+        hist.recordReading(for: oldMouse, utcNow: now.addingTimeInterval(-10 * 86400))
+        hist.flush()
+
+        // Fresh monitor restart with no live AirPods present (reloads snapshots from disk)
+        let reloadedHist = BatteryHistoryService(persistToDisk: true, customFileURL: tmp)
+        let provider = SimulatedDeviceProvider()
+        let activeMx4 = DeviceInfo(id: "logi:mx4", name: "MX Master 4", brand: "Logitech", category: .mouse, state: .connected, batteryPercent: 85)
+        provider.set([activeMx4])
+
+        let monitor = DeviceMonitorService(
+            providers: [provider],
+            hideInactiveDevices: true,
+            historyService: reloadedHist,
+            showRecentlyInactiveDevices: false
+        )
+        defer { monitor.stop() }
+
+        let offVisible = await monitor.refreshNow(nowUtc: now)
+        #expect(offVisible.count == 1 && offVisible[0].name == "MX Master 4")
+
+        // Enabling Show Recently Inactive immediately hydrates 2-day-old AirPods without hardware I/O and excludes 10-day-old mouse
+        monitor.setShowRecentlyInactiveDevices(true, nowUtc: now)
+        let onVisible = monitor.devices
+        #expect(onVisible.count == 2)
+        #expect(onVisible[0].name == "MX Master 4" && onVisible[0].isConnectedOrCharging)
+        let hydrated = onVisible[1]
+        #expect(hydrated.name == "AirPods Pro 3")
+        #expect(hydrated.isInactive)
+        #expect(hydrated.batteryPercent == 5)
+        #expect(hydrated.leftBatteryPercent == 5 && hydrated.rightBatteryPercent == 10 && hydrated.caseBatteryPercent == 60)
+        #expect(hydrated.lastSeenText == "Last seen 2 days ago")
+        #expect(hydrated.chargeLevelCaptionText == "Last Known Charge")
+        #expect(!hydrated.isChargingState && !hydrated.isLowBattery() && !hydrated.isCriticalBattery())
+
+        // Strict guardrails: 5% inactive device NEVER triggers low-battery alert or lowers tray icon!
+        let alertSvc = LowBatteryAlertService()
+        #expect(alertSvc.evaluate(devices: onVisible, utcNow: now).isEmpty)
+
+        let tray = TrayIconState.compute(devices: onVisible, dynamicEnabled: true)
+        #expect(tray.tier == .normal && tray.fillBucket == 85 && !tray.anyCharging)
+        #expect(TrayIconState.formatTooltip(devices: onVisible) == "MX4: 85%")
+
+        // Legacy v1 history file (samples only, no `snapshots` object) synthesizes known devices
+        let legacyTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sab-legacy-v1-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: legacyTmp) }
+        let iso = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3600))
+        let legacyJson = #"{"version":1,"devices":{"keychron_k1_max":[{"t":"\#(iso)","p":64,"c":false}]}}"#
+        try legacyJson.write(to: legacyTmp, atomically: true, encoding: .utf8)
+        let legacySvc = BatteryHistoryService(persistToDisk: true, customFileURL: legacyTmp)
+        let synth = legacySvc.tryGetRecentSnapshot(canonicalKey: "keychron_k1_max", maxAge: 7 * 86400, utcNow: now)
+        #expect(synth?.name == "Keychron K1 Max" && synth?.batteryPercent == 64)
+    }
+
+    @Test("MonochromeCells style and InlineBatteryStrip settings normalize and decode legacy JSON safely")
+    func monochromeCellsAndInlineStripSettings() throws {
+        // Legacy settings JSON without v1.4/v1.5 keys decodes with safe defaults
+        let legacyData = Data(#"{"trayIconStyle":"monochromecells"}"#.utf8)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: legacyData)
+        #expect(decoded.trayIconStyle == AppSettings.trayStyleMonochromeCells)
+        #expect(decoded.showRecentlyInactiveDevices == false)
+        #expect(decoded.customDeviceAliases.isEmpty)
+        #expect(decoded.inlineBatteryStripEnabled == false)
+        #expect(decoded.inlineStripClickAction == AppSettings.stripClickToggleFlyout)
+        #expect(decoded.inlineStripAutoHideInFullscreen == true)
+        #expect(decoded.inlineStripRightOffsetDip == nil)
+
+        var s = AppSettings(
+            trayIconStyle: "MONOCHROMECELLS",
+            inlineBatteryStripEnabled: true,
+            inlineStripClickAction: "opendashboard",
+            inlineStripRightOffsetDip: -50
+        )
+        s.normalize()
+        #expect(s.trayIconStyle == AppSettings.trayStyleMonochromeCells)
+        #expect(s.inlineStripClickAction == AppSettings.stripClickOpenDashboard)
+        #expect(s.inlineStripRightOffsetDip == nil)
+
+        s.inlineStripRightOffsetDip = 240.5
+        s.normalize()
+        #expect(s.inlineStripRightOffsetDip == 240.5)
+
+        let dev = DeviceInfo(id: "mx4", name: "MX Master 4", state: .connected, batteryPercent: 75)
+        let monoDark = TrayIconState.compute(devices: [dev], dynamicEnabled: true, style: .monochromeCells, isLightMenuBar: false)
+        let monoLight = TrayIconState.compute(devices: [dev], dynamicEnabled: true, style: .monochromeCells, isLightMenuBar: true)
+        #expect(monoDark.style == .monochromeCells && monoLight.style == .monochromeCells && monoDark != monoLight)
+    }
 }

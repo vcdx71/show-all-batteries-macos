@@ -17,7 +17,7 @@ struct CompanionBannerModel: Equatable {
 
     var title: String {
         let names = unmutedSources.map(\.displayName).joined(separator: " & ")
-        return "\(device.name) detected — \(names) may show duplicate battery alerts"
+        return "\(device.displayName) detected — \(names) may show duplicate battery alerts"
     }
 
     var muteButtonLabel: String {
@@ -59,6 +59,7 @@ final class AppStore {
     let companionService: CompanionAlertService
     let monitor: DeviceMonitorService
     private let hotplugMonitor: HidHotplugMonitor
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private let includeMacBatteryBox: AtomicBoolBox
     private let showSleepingDonglesBox: AtomicBoolBox
@@ -68,6 +69,7 @@ final class AppStore {
     var onPollFinished: (([DeviceInfo]) -> Void)?
     var onThemeChanged: ((ThemeMode) -> Void)?
     var onTrayNeedsUpdate: (() -> Void)?
+    var onInlineStripNeedsUpdate: (() -> Void)?
 
     private final class AtomicBoolBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -103,10 +105,12 @@ final class AppStore {
         self.companionBackend = backend
         self.companionService = CompanionAlertService(backend: backend)
         let deviceMonitor = DeviceMonitorService(
+            showRecentlyInactiveDevices: loaded.showRecentlyInactiveDevices,
             includeMacBattery: { flagBox.get() },
             showSleepingDongleDevices: { sleepingDonglesBox.get() },
             showInactiveBluetoothDevices: { inactiveBtBox.get() }
         )
+        deviceMonitor.applyCustomAliases(loaded.customDeviceAliases)
         self.monitor = deviceMonitor
         self.hotplugMonitor = HidHotplugMonitor { [weak deviceMonitor] in
             deviceMonitor?.notifyHardwareChanged()
@@ -118,19 +122,42 @@ final class AppStore {
             }
         }
 
+        self.sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.monitor.notifySystemSuspend()
+            }
+        }
+
         self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.monitor.notifyHardwareChanged()
+                self?.monitor.notifySystemResume()
             }
         }
     }
 
     var displayedDevices: [DeviceInfo] {
-        isPreviewMode ? previewDevices : liveDevices
+        if isPreviewMode {
+            return settings.showRecentlyInactiveDevices
+                ? previewDevices
+                : previewDevices.filter(\.isConnectedOrCharging)
+        }
+        return liveDevices
+    }
+
+    var displayedActiveDevices: [DeviceInfo] {
+        displayedDevices.filter(\.isConnectedOrCharging)
+    }
+
+    var displayedInactiveDevices: [DeviceInfo] {
+        displayedDevices.filter(\.isInactive)
     }
 
     var selectedDetailDevice: DeviceInfo? {
@@ -158,25 +185,32 @@ final class AppStore {
 
     var dashboardSubtitle: String {
         if isPreviewMode {
-            return "Preview Mode — demonstrating Connected, Charging (hover for ETA), and Inactive states"
+            let inactiveCount = displayedInactiveDevices.count
+            return inactiveCount > 0
+                ? "Preview Mode — demonstrating Connected, Charging (hover for ETA), and Recently Inactive states"
+                : "Preview Mode — demonstrating Connected and Charging states (toggle Show Inactive to preview inactive cards)"
         }
         if !hasCompletedInitialPoll && liveDevices.isEmpty {
             return "Scanning wireless devices..."
         }
         let active = liveDevices.filter(\.isConnectedOrCharging)
-        let sleeping = liveDevices.filter(\.isInactive)
-        if active.isEmpty && sleeping.isEmpty {
+        let inactive = liveDevices.filter(\.isInactive)
+        if active.isEmpty && inactive.isEmpty {
             return "No wireless devices connected"
         }
         if active.isEmpty {
-            let noun = sleeping.count == 1 ? "device" : "devices"
-            return "\(sleeping.count) paired \(noun) asleep — wake to read live battery"
+            let noun = inactive.count == 1 ? "device" : "devices"
+            return settings.showRecentlyInactiveDevices
+                ? "No active devices • \(inactive.count) recently inactive \(noun)"
+                : "\(inactive.count) paired \(noun) asleep — wake to read live battery"
         }
         let charging = active.filter(\.isChargingState).count
         let noun = active.count == 1 ? "device" : "devices"
         var parts = ["\(active.count) \(noun) connected"]
         if charging > 0 { parts.append("\(charging) charging") }
-        if !sleeping.isEmpty { parts.append("\(sleeping.count) asleep") }
+        if !inactive.isEmpty {
+            parts.append(settings.showRecentlyInactiveDevices ? "\(inactive.count) inactive" : "\(inactive.count) asleep")
+        }
         return parts.joined(separator: " • ")
     }
 
@@ -192,6 +226,10 @@ final class AppStore {
     }
 
     func stopMonitoring() {
+        if let obs = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            sleepObserver = nil
+        }
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
@@ -381,6 +419,40 @@ final class AppStore {
         activeCompanionBanner = nil
     }
 
+    // MARK: - Custom Device Aliases & Recently Inactive Toggle
+
+    func setShowRecentlyInactiveDevices(_ show: Bool) {
+        guard settings.showRecentlyInactiveDevices != show else { return }
+        updateSettings(statusMessage: show ? "Showing recently inactive devices" : "Hiding recently inactive devices") { s in
+            s.showRecentlyInactiveDevices = show
+        }
+        if !show, case .deviceDetail = route, selectedDetailDevice == nil {
+            route = .dashboard
+            detailCompanionSources = []
+        }
+    }
+
+    func saveDeviceAlias(_ rawAlias: String?, for device: DeviceInfo) {
+        let normalized = AppSettings.normalizeAlias(rawAlias)
+        let effective: String? = if let normalized, normalized != device.hardwareName.trimmingCharacters(in: .whitespacesAndNewlines) {
+            normalized
+        } else {
+            nil
+        }
+
+        if device.isPreview {
+            if let idx = previewDevices.firstIndex(where: { $0.id == device.id }) {
+                previewDevices[idx].customAlias = effective
+            }
+            return
+        }
+
+        let key = DeviceKeyNormalizer.canonicalDeviceKey(for: device)
+        updateSettings(statusMessage: effective == nil ? "Device name reset" : "Device renamed") { s in
+            s.setDeviceAlias(effective, for: key)
+        }
+    }
+
     // MARK: - Settings Mutations
 
     func updateSettings(statusMessage: String = "Saved", _ mutate: (inout AppSettings) -> Void) {
@@ -388,6 +460,8 @@ final class AppStore {
         let oldIncludeMac = settings.includeMacBattery
         let oldSleepingDongles = settings.showSleepingDongleDevices
         let oldInactiveBt = settings.showInactiveBluetoothDevices
+        let oldRecentlyInactive = settings.showRecentlyInactiveDevices
+        let oldAliases = settings.customDeviceAliases
         mutate(&settings)
         settings.normalize()
         settingsService.save(settings)
@@ -398,6 +472,13 @@ final class AppStore {
         companionBackend.syncMutedIds(settings.mutedCompanionSourceIds)
         saveStatusText = "\(statusMessage) • \(Self.timeFormatter.string(from: Date()))"
 
+        if settings.customDeviceAliases != oldAliases {
+            monitor.applyCustomAliases(settings.customDeviceAliases)
+            updateCompanionBanner()
+        }
+        if settings.showRecentlyInactiveDevices != oldRecentlyInactive {
+            monitor.setShowRecentlyInactiveDevices(settings.showRecentlyInactiveDevices)
+        }
         if settings.resolvedThemeMode != oldTheme {
             onThemeChanged?(settings.resolvedThemeMode)
         }
@@ -407,6 +488,7 @@ final class AppStore {
             refreshNow(forceProfiler: false)
         }
         onTrayNeedsUpdate?()
+        onInlineStripNeedsUpdate?()
     }
 
     func setStartAtLogin(_ enabled: Bool) {
@@ -464,6 +546,7 @@ final class AppStore {
 
         updateCompanionBanner()
         onTrayNeedsUpdate?()
+        onInlineStripNeedsUpdate?()
         onPollFinished?(devices)
 
         let suppress = settings.suppressAlertsInFullscreen && UserNotificationStateService.shouldSuppressNotifications()

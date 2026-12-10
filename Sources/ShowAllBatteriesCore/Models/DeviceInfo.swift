@@ -3,6 +3,9 @@ import Foundation
 public struct DeviceInfo: Identifiable, Sendable, Equatable {
     public let id: String
     public var name: String
+    /// Optional user-defined display alias. Underlying `name` (hardware name) stays intact for
+    /// canonical key generation, artwork resolution, hardware lookup, and history tracking.
+    public var customAlias: String?
     public var brand: String
     public var category: DeviceCategory
     public var state: DeviceConnectionState
@@ -29,6 +32,10 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
     public var chargingEtaTooltip: String?
     public var dischargeEtaText: String?
     public var statusDetail: String?
+    /// UTC timestamp when an inactive device was last observed connected/active.
+    public var lastSeenUtc: Date?
+    /// Human-readable relative last-seen text for recently inactive devices (e.g. "Last seen 12 min ago").
+    public var lastSeenText: String?
     public var lastUpdated: Date
 
     private var _relativeMaxCapacityPercent: Int?
@@ -67,6 +74,7 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
     public init(
         id: String,
         name: String,
+        customAlias: String? = nil,
         brand: String = "",
         category: DeviceCategory = .generic,
         state: DeviceConnectionState = .inactive,
@@ -86,6 +94,8 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
         chargingEtaTooltip: String? = nil,
         dischargeEtaText: String? = nil,
         statusDetail: String? = nil,
+        lastSeenUtc: Date? = nil,
+        lastSeenText: String? = nil,
         lastUpdated: Date = Date(),
         relativeMaxCapacityPercent: Int? = nil,
         chargeCycleCount: Int? = nil,
@@ -95,6 +105,7 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
     ) {
         self.id = id
         self.name = name
+        self.customAlias = customAlias
         self.brand = brand
         self.category = category
         self.state = state
@@ -114,6 +125,8 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
         self.chargingEtaTooltip = chargingEtaTooltip
         self.dischargeEtaText = dischargeEtaText
         self.statusDetail = statusDetail
+        self.lastSeenUtc = lastSeenUtc
+        self.lastSeenText = lastSeenText
         self.lastUpdated = lastUpdated
         self._relativeMaxCapacityPercent = relativeMaxCapacityPercent.map { min(max($0, 0), 100) }
         self._chargeCycleCount = chargeCycleCount.flatMap { $0 >= 0 ? $0 : nil }
@@ -122,18 +135,32 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
         self.sortPriority = sortPriority
     }
 
+    public var hardwareName: String { name }
+
+    public var effectiveCustomAlias: String? {
+        guard let normalized = AppSettings.normalizeAlias(customAlias) else { return nil }
+        if normalized == name.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return nil
+        }
+        return normalized
+    }
+
+    public var hasCustomAlias: Bool { effectiveCustomAlias != nil }
+    public var displayName: String { effectiveCustomAlias ?? name }
+
     public var isInactive: Bool { state == .inactive }
-    public var isChargingState: Bool { state == .charging || isCharging }
+    public var isChargingState: Bool { !isInactive && (state == .charging || isCharging) }
     public var isConnectedOrCharging: Bool { state != .inactive }
     public var hasBatteryReading: Bool { (batteryPercent ?? -1) >= 0 && batteryPercent != nil }
+    public var chargeLevelCaptionText: String { isInactive ? "Last Known Charge" : "Current Charge" }
 
     public func isLowBattery(lowThreshold: Int = AppSettings.defaultGentleThresholdPercent) -> Bool {
-        guard let pct = batteryPercent, !isChargingState else { return false }
+        guard !isInactive, let pct = batteryPercent, !isChargingState else { return false }
         return pct < lowThreshold
     }
 
     public func isCriticalBattery(criticalThreshold: Int = AppSettings.defaultCriticalThresholdPercent) -> Bool {
-        guard let pct = batteryPercent, !isChargingState else { return false }
+        guard !isInactive, let pct = batteryPercent, !isChargingState else { return false }
         return pct < criticalThreshold
     }
 
@@ -183,10 +210,26 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
     }
 
     public var effectiveEtaText: String? {
-        isChargingState ? chargingEtaTooltip : dischargeEtaText
+        isInactive ? nil : (isChargingState ? chargingEtaTooltip : dischargeEtaText)
     }
 
     public var effectiveBatteryTooltip: String? {
+        if isInactive {
+            let trimmedLastSeen = lastSeenText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let lastKnown: String? = if !trimmedLastSeen.isEmpty {
+                hasBatteryReading ? "Last known battery (\(trimmedLastSeen))" : trimmedLastSeen
+            } else {
+                statusDetail
+            }
+            let inactiveSub = subBatteryCompactSummary
+            let hasLastKnown = !(lastKnown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasSub = !(inactiveSub?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if hasSub, hasLastKnown, let inactiveSub, let lastKnown {
+                return "\(inactiveSub)\n\(lastKnown)"
+            }
+            return hasSub ? inactiveSub : (hasLastKnown ? lastKnown : nil)
+        }
+
         let primary = isChargingState ? chargingEtaTooltip : (dischargeEtaText ?? statusDetail)
         let sub = subBatteryCompactSummary
         let hasPrimary = !(primary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -198,6 +241,14 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
     }
 
     public var flyoutSubtitleText: String {
+        if isInactive {
+            let trimmedLastSeen = lastSeenText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let sub = subBatteryCompactSummary, !sub.isEmpty {
+                return !trimmedLastSeen.isEmpty ? "\(trimmedLastSeen) • \(sub)" : sub
+            }
+            return !trimmedLastSeen.isEmpty ? trimmedLastSeen : "Inactive • \(connectionLabel)"
+        }
+
         if let sub = subBatteryCompactSummary, !sub.isEmpty {
             return sub
         }
@@ -268,7 +319,8 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
         case .charging:
             return batteryPercent == 100 ? "Fully Charged" : "Charging"
         case .inactive:
-            return "Inactive"
+            let trimmed = lastSeenText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "Inactive" : trimmed
         case .connected:
             return "Connected"
         }
@@ -281,6 +333,7 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
     /// Compares all telemetry/UI fields except `lastUpdated` so unchanged polls do not trigger view churn.
     public func hasSameTelemetry(as other: DeviceInfo) -> Bool {
         name == other.name
+            && effectiveCustomAlias == other.effectiveCustomAlias
             && brand == other.brand
             && category == other.category
             && state == other.state
@@ -300,6 +353,7 @@ public struct DeviceInfo: Identifiable, Sendable, Equatable {
             && chargingEtaTooltip == other.chargingEtaTooltip
             && dischargeEtaText == other.dischargeEtaText
             && statusDetail == other.statusDetail
+            && lastSeenText == other.lastSeenText
             && relativeMaxCapacityPercent == other.relativeMaxCapacityPercent
             && chargeCycleCount == other.chargeCycleCount
             && designedCycleCount == other.designedCycleCount

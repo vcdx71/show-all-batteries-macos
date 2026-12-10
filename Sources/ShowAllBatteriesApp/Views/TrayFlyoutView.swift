@@ -139,7 +139,7 @@ private struct FlyoutDeviceRow: View {
                 .frame(width: 34, height: 34)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(device.name)
+                    Text(device.displayName)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(device.isInactive ? palette.textInactive : palette.textPrimary)
                         .lineLimit(1)
@@ -176,13 +176,15 @@ private struct FlyoutDeviceRow: View {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isHovered ? palette.cardHoverBg : palette.cardBg)
+                    .fill(device.isInactive ? palette.cardInactiveBg : (isHovered ? palette.cardHoverBg : palette.cardBg))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(
-                                device.isChargingState && !device.isInactive
-                                    ? palette.cardChargingBorder
-                                    : (isHovered ? palette.cardHoverBorder : palette.cardBorder),
+                                device.isInactive
+                                    ? palette.cardInactiveBorder
+                                    : (device.isChargingState
+                                        ? palette.cardChargingBorder
+                                        : (isHovered ? palette.cardHoverBorder : palette.cardBorder)),
                                 lineWidth: 1
                             )
                     )

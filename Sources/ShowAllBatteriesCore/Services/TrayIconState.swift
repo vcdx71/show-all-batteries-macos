@@ -9,12 +9,16 @@ public enum TrayAlertTier: String, Sendable, Equatable, Hashable {
 public enum TrayIconStyleKind: String, CaseIterable, Sendable, Equatable, Hashable {
     case retroCells = "RetroCells"
     case fluentSpectrum = "FluentSpectrum"
+    case monochromeCells = "MonochromeCells"
     case classicRainbow = "ClassicRainbow"
 
     public static func parse(_ raw: String?) -> TrayIconStyleKind {
         guard let raw else { return .retroCells }
         if raw.caseInsensitiveCompare(AppSettings.trayStyleFluentSpectrum) == .orderedSame {
             return .fluentSpectrum
+        }
+        if raw.caseInsensitiveCompare(AppSettings.trayStyleMonochromeCells) == .orderedSame {
+            return .monochromeCells
         }
         if raw.caseInsensitiveCompare(AppSettings.trayStyleClassicRainbow) == .orderedSame {
             return .classicRainbow
@@ -26,6 +30,7 @@ public enum TrayIconStyleKind: String, CaseIterable, Sendable, Equatable, Hashab
         switch self {
         case .retroCells: "Retro Cells"
         case .fluentSpectrum: "Fluent Spectrum"
+        case .monochromeCells: "Monochrome Cells"
         case .classicRainbow: "Classic Rainbow"
         }
     }
@@ -34,6 +39,7 @@ public enum TrayIconStyleKind: String, CaseIterable, Sendable, Equatable, Hashab
         switch self {
         case .retroCells: "Slim 4-bar 80s cells"
         case .fluentSpectrum: "Smooth rainbow capsule"
+        case .monochromeCells: "Auto Light/Dark · macOS"
         case .classicRainbow: "Original app icon"
         }
     }
@@ -164,11 +170,18 @@ public struct TrayIconState: Sendable, Equatable, Hashable {
 
         let parts = active.prefix(3).compactMap { dev -> String? in
             guard let pct = dev.batteryPercent else { return nil }
-            let short = shortDeviceName(dev.name)
+            let short = shortDisplayName(dev)
             return "\(short): \(pct)%\(dev.isChargingState ? "⚡" : "")"
         }
         let joined = parts.joined(separator: " | ")
         return joined.count <= 63 ? joined : String(joined.prefix(63))
+    }
+
+    public static func shortDisplayName(_ device: DeviceInfo) -> String {
+        if let alias = device.effectiveCustomAlias {
+            return alias.count > 14 ? "\(alias.prefix(13))…" : alias
+        }
+        return shortDeviceName(device.name)
     }
 
     public static func shortDeviceName(_ name: String) -> String {

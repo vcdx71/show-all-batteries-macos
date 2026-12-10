@@ -16,29 +16,45 @@ struct SettingsView: View {
                     Text("Settings")
                         .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
-                    Text("Appearance, startup, menu bar icon, battery alerts, and macOS hardware permissions")
+                    Text("Appearance, inline strip, startup, menu bar icon, battery alerts, and macOS hardware permissions")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.textSecondary)
                 }
                 .padding(.bottom, 6)
 
-                // 1. Appearance
-                settingsCard(title: "Appearance", subtitle: "Match your Mac appearance or lock Light / Dark mode") {
-                    settingRow(
-                        title: "App Theme",
-                        subtitle: "Automatically follows macOS Light and Dark mode when set to System"
-                    ) {
-                        HStack(spacing: 6) {
-                            ForEach(ThemeMode.allCases, id: \.self) { mode in
-                                pillChoice(
-                                    label: mode.rawValue,
-                                    selected: store.settings.resolvedThemeMode == mode
-                                ) {
-                                    store.updateSettings(statusMessage: "Theme updated") { s in
-                                        s.resolvedThemeMode = mode
+                // 1. Appearance & Display
+                settingsCard(title: "Appearance & Display", subtitle: "Theme mode and recently inactive device visibility") {
+                    VStack(spacing: 14) {
+                        settingRow(
+                            title: "App Theme",
+                            subtitle: "Automatically follows macOS Light and Dark mode when set to System"
+                        ) {
+                            HStack(spacing: 6) {
+                                ForEach(ThemeMode.allCases, id: \.self) { mode in
+                                    pillChoice(
+                                        label: mode.rawValue,
+                                        selected: store.settings.resolvedThemeMode == mode
+                                    ) {
+                                        store.updateSettings(statusMessage: "Theme updated") { s in
+                                            s.resolvedThemeMode = mode
+                                        }
                                     }
                                 }
                             }
+                        }
+
+                        Divider().overlay(palette.divider)
+
+                        settingRow(
+                            title: "Show Recently Inactive Devices",
+                            subtitle: "Surface disconnected or sleeping devices seen within the last 7 days with their last-known battery (alerts and menu bar icon stay active-only)"
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { store.settings.showRecentlyInactiveDevices },
+                                set: { v in store.setShowRecentlyInactiveDevices(v) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
                         }
                     }
                 }
@@ -81,7 +97,7 @@ struct SettingsView: View {
 
                         Divider().overlay(palette.divider)
 
-                        // Menu Bar Icon Style Picker (matches upstream v1.3.0)
+                        // Menu Bar Icon Style Picker (matches upstream v1.5.0: 4 selectable styles)
                         VStack(alignment: .leading, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Menu Bar Icon Style")
@@ -180,6 +196,90 @@ struct SettingsView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                         }
+                    }
+                }
+
+                // 2b. Glanceable Inline Battery Strip (upstream v1.5.0)
+                settingsCard(
+                    title: "Inline Battery Strip",
+                    subtitle: "Razor-thin floating battery percentage pill docked below the macOS menu bar"
+                ) {
+                    VStack(spacing: 14) {
+                        settingRow(
+                            title: "Show Inline Battery Strip",
+                            subtitle: "Display live active device silhouettes and percentages in a non-focus-stealing pill"
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { store.settings.inlineBatteryStripEnabled },
+                                set: { v in
+                                    store.updateSettings(statusMessage: v ? "Inline battery strip enabled" : "Inline battery strip hidden") { s in
+                                        s.inlineBatteryStripEnabled = v
+                                    }
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                        }
+
+                        VStack(spacing: 14) {
+                            Divider().overlay(palette.divider)
+
+                            settingRow(
+                                title: "Strip Position",
+                                subtitle: "Drag the pill horizontally along the top edge to reposition; saved per offset from right edge"
+                            ) {
+                                Button("Reset Position") {
+                                    store.updateSettings(statusMessage: "Inline strip position reset") { s in
+                                        s.inlineStripRightOffsetDip = nil
+                                    }
+                                }
+                                .buttonStyle(FluentActionButtonStyle(palette: palette))
+                                .disabled(store.settings.inlineStripRightOffsetDip == nil)
+                                .opacity(store.settings.inlineStripRightOffsetDip == nil ? 0.55 : 1.0)
+                            }
+
+                            Divider().overlay(palette.divider)
+
+                            settingRow(
+                                title: "Left-Click Action",
+                                subtitle: "Choose what happens when you click the inline strip"
+                            ) {
+                                HStack(spacing: 6) {
+                                    let isOpenDash = store.settings.inlineStripClickAction
+                                        .caseInsensitiveCompare(AppSettings.stripClickOpenDashboard) == .orderedSame
+                                    pillChoice(label: "Toggle Flyout", selected: !isOpenDash) {
+                                        store.updateSettings(statusMessage: "Strip click action updated") { s in
+                                            s.inlineStripClickAction = AppSettings.stripClickToggleFlyout
+                                        }
+                                    }
+                                    pillChoice(label: "Open Dashboard", selected: isOpenDash) {
+                                        store.updateSettings(statusMessage: "Strip click action updated") { s in
+                                            s.inlineStripClickAction = AppSettings.stripClickOpenDashboard
+                                        }
+                                    }
+                                }
+                            }
+
+                            Divider().overlay(palette.divider)
+
+                            settingRow(
+                                title: "Auto-Hide in Fullscreen",
+                                subtitle: "Automatically hide the floating strip while watching fullscreen video or playing games"
+                            ) {
+                                Toggle("", isOn: Binding(
+                                    get: { store.settings.inlineStripAutoHideInFullscreen },
+                                    set: { v in
+                                        store.updateSettings(statusMessage: "Strip fullscreen behavior updated") { s in
+                                            s.inlineStripAutoHideInFullscreen = v
+                                        }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+                        }
+                        .opacity(store.settings.inlineBatteryStripEnabled ? 1.0 : 0.48)
+                        .disabled(!store.settings.inlineBatteryStripEnabled)
                     }
                 }
 
@@ -632,6 +732,23 @@ private struct TrayIconStyleCard: View {
                         endPoint: CGPoint(x: 24.1, y: 16.0)
                     )
                 )
+                ctx.stroke(shell, with: .color(.white), lineWidth: 1.55)
+                ctx.fill(nub, with: .color(.white))
+            }
+            .frame(width: 30, height: 30)
+
+        case .monochromeCells:
+            Canvas { ctx, size in
+                let sx = size.width / 32.0
+                let sy = size.height / 32.0
+                ctx.scaleBy(x: sx, y: sy)
+                let shell = Path(roundedRect: CGRect(x: 1.5, y: 9.2, width: 25.4, height: 13.6), cornerRadius: 3.2)
+                let nub = Path(roundedRect: CGRect(x: 28.1, y: 13.2, width: 2.0, height: 5.6), cornerRadius: 1.0)
+                let xs: [CGFloat] = [3.8, 9.5, 15.2, 20.9]
+                for i in 0..<4 {
+                    let fill: Color = i < 3 ? .white : Color.white.opacity(34.0 / 255.0)
+                    ctx.fill(Path(roundedRect: CGRect(x: xs[i], y: 11.4, width: 3.6, height: 9.2), cornerRadius: 0.9), with: .color(fill))
+                }
                 ctx.stroke(shell, with: .color(.white), lineWidth: 1.55)
                 ctx.fill(nub, with: .color(.white))
             }

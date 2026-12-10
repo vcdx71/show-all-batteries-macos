@@ -1,15 +1,15 @@
 # Show All Batteries for macOS
 
-A native Swift 6 / SwiftUI / AppKit macOS 15+ port of **[blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)** (`v1.3.0`), created by **Blair ([@blarblarblar](https://github.com/blarblarblar))**.
+A native Swift 6 / SwiftUI / AppKit macOS 15+ port of **[blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)** (`v1.4.0` + `v1.5.0`), created by **Blair ([@blarblarblar](https://github.com/blarblarblar))**.
 
 > **Huge credit to Blair ([@blarblarblar](https://github.com/blarblarblar))!**
-> Everything that makes this app great — the original design language, hardware protocol research (Logitech HID++, Razer 90-byte HID, Keychron Ultra-Link 8K & Raw HID, Apple Continuity BLE TLV decoding), colorway/SKU identity catalogs, 3-pose device artwork, CC/CV charging estimator, 30-day battery history & discharge insights, low/full alert engine, companion app guidance, and selectable tray icon styles — comes directly from Blair's original Windows 11 project at **[github.com/blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)**. This repository is strictly a macOS port published with Blair's permission so Mac users can enjoy the same experience natively. Please star and support the original repository!
+> Everything that makes this app great — the original design language, hardware protocol research (Logitech HID++, Razer 90-byte HID, Keychron Ultra-Link 8K & Raw HID, Apple Continuity BLE TLV decoding), colorway/SKU identity catalogs, 3-pose device artwork, CC/CV charging estimator, 30-day battery history & sleep-gap discharge insights, custom device aliases, 7-day recently inactive device history, low/full alert engine, companion app guidance, selectable tray icon styles (including Monochrome Cells), and the glanceable inline battery strip — comes directly from Blair's original Windows 11 project at **[github.com/blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)**. This repository is strictly a macOS port published with Blair's permission so Mac users can enjoy the same experience natively. Please star and support the original repository!
 
 Monitors live battery levels, charging status, CC/CV time-to-full estimates, rolling 30-day battery history & discharge insights, and battery health across wireless peripherals from a sleek dashboard window and dynamic menu bar flyout — engineered with idle-aware RF throttling so connected mice and keyboards sleep normally without extra battery drain.
 
 ## Credits & Upstream Attribution
 
-- **Original Author & Creator:** **Blair ([@blarblarblar](https://github.com/blarblarblar))** — author of [blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries) (synced through `v1.3.0`).
+- **Original Author & Creator:** **Blair ([@blarblarblar](https://github.com/blarblarblar))** — author of [blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries) (synced through `v1.4.0` + `v1.5.0` `main` @ `5817211`).
 - **Original Assets & Artwork:** All device artwork PNGs (`Sources/ShowAllBatteriesCore/Resources/Devices/`) and the app icon (`app_icon.png`) originate from `blarblarblar/show-all-batteries` and belong to the upstream project (included here with permission).
 - **Upstream License Note:** Upstream currently does not ship a `LICENSE` file; please check [blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries) or reach out to `@blarblarblar` before redistributing derived work or artwork.
 
@@ -26,11 +26,15 @@ Monitors live battery levels, charging status, CC/CV time-to-full estimates, rol
   - Per-category host input idle checks (`CGEventSource` mouse vs. keyboard idle time, with `IOHIDSystem` `HIDIdleTime` fallback) skip all RF queries while you are idle (`≥ 90 s` mouse, `≥ 60 s` keyboard) — so peripherals still enter deep sleep overnight even when display/system sleep assertions keep your Mac awake.
   - Receiver pairing tables (including empty slots) are cached for 10 min (`30 s` when a receiver has 0 discovered devices), and `IOHIDDevice` handles are opened lazily so throttled/idle ticks spawn zero threads and emit zero packets.
   - Automatically drops to background cadence when unfocused or occluded, pauses polling and BLE scanning while the display is asleep or locked, and only pulses the charging halo when the window is focused and a device is actively charging below 100%.
-- **Menu Bar Flyout & Selectable Retina Status Icon Styles**
-  - Three selectable high-DPI menu bar icon styles in Settings (**Retro Cells**, **Fluent Spectrum**, and **Classic Rainbow**) with automatic light/dark macOS menu bar adaptation, live 5%-bucketed battery level, charging bolt, and Low/Critical badge dot, value-cached with debounced appearance tracking (zero multi-display replicant redraw spin).
-  - Left-click opens the minimalist icon-first popover flyout; double-click opens the Dashboard; right-click opens a quick menu. Closing the Dashboard hides cleanly to the menu bar.
-- **30-Day History, Discharge Insights & Adaptive Battery Health**
-  - Debounced rolling 30-day history saved to `~/Library/Application Support/ShowAllBatteries/battery_history.json`.
+- **Menu Bar Flyout, Selectable Retina Status Icon Styles & Glanceable Inline Battery Strip**
+  - Four selectable high-DPI menu bar icon styles in Settings (**Retro Cells**, **Fluent Spectrum**, **Monochrome Cells**, and **Classic Rainbow**) with automatic light/dark macOS menu bar adaptation, live 5%-bucketed battery level, charging bolt, and Low/Critical badge dot, value-cached with debounced appearance tracking (zero multi-display replicant redraw spin).
+  - Optional **Inline Battery Strip**: a razor-thin, zero-animation, non-focus-stealing floating pill docked below the macOS menu bar displaying up to 6 active device silhouettes + live tabular percentages (`+N` overflow), horizontal drag-to-reposition with persisted right-edge offset, fullscreen auto-hide, configurable left-click action (**Toggle Flyout** or **Open Dashboard**), and quick right-click context menu.
+  - Left-click on the menu bar icon opens the minimalist icon-first popover flyout; double-click opens the Dashboard; right-click opens a quick menu. Closing the Dashboard hides cleanly to the menu bar.
+- **Custom Device Aliases & 7-Day Recently Inactive Devices**
+  - Rename any device inline on its Detail page (up to 48 characters, with 1-click Reset and subtle hardware-name subtitle) — custom aliases propagate across Dashboard cards, sidebar, menu bar flyout, menu bar tooltip, inline battery strip, and battery notices while keeping hardware matching, icons, and history keyed to the real device name.
+  - Toggle **Show Inactive** in the Dashboard header (synced with Settings) to surface recently disconnected or sleeping devices seen within the last 7 days in a visually separated muted section with last-known charge and relative `"Last seen …"` timestamps — while alerts, menu bar icon state, and the inline strip stay strictly active-only.
+- **30-Day History, Sleep-Gap Discharge Insights & Adaptive Battery Health**
+  - Debounced rolling 30-day history saved to `~/Library/Application Support/ShowAllBatteries/battery_history.json`, recording `SystemSleepGap` markers across Mac sleep/wake cycles so overnight sleep gaps cleanly split active discharging segments in `O(N + G)` without distorting drain rates or ETAs, plus `RecentDeviceSnapshot` persistence for the 7-day inactive view.
   - Interactive `24H` / `7D` / `30D` Canvas trend chart with segmented On-Battery / Charging gradient fills and hover crosshair tooltip.
   - Adaptive Light/Dark 3-card Battery Health section (`Good` ≥ 80%, `Fair` 60–79%, `Poor` < 60%, max capacity with 80% tick, cycle count).
 - **Floating Non-Focus-Stealing Notices (Fullscreen & Focus Aware)**
@@ -39,7 +43,7 @@ Monitors live battery levels, charging status, CC/CV time-to-full estimates, rol
 - **Companion App Duplicate Alert Guidance**
   - Detects installed/running macOS companion apps (**Logi Options+**, **Logitech G HUB**, **Razer Synapse**, **Keychron Launcher**, **AirBuddy**, **MagicPods**, **Corsair iCUE**, **SteelSeries GG**, and **macOS Bluetooth Notifications**) with a dismissible new-device InfoBar, local silence tracking, app launcher, and 1-click shortcut to **System Settings → Notifications**.
 - **Native macOS Integration**
-  - Launch at Login via `SMAppService.mainApp` (when installed as `.app`), `IOHIDManager` USB/BT hotplug notifications, `NSWorkspace.didWakeNotification` instant rescan on wake, and POSIX `flock` + `DistributedNotificationCenter` single-instance enforcement.
+  - Launch at Login via `SMAppService.mainApp` (when installed as `.app`), `IOHIDManager` USB/BT hotplug notifications, `NSWorkspace.willSleepNotification` / `didWakeNotification` sleep-gap recording and single coalesced 2 s post-wake rescan (absorbing duplicate wake and USB/BT re-enumeration storms), and POSIX `flock` + `DistributedNotificationCenter` single-instance enforcement.
 
 ## Keychron 2.4 GHz Keyboard Battery Support (`0xA4`)
 

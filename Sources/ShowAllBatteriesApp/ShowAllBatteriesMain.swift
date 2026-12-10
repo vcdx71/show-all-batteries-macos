@@ -64,7 +64,7 @@ enum ShowAllBatteriesMain {
 
         if options.showHelp {
             print("""
-            Show All Batteries for macOS (v1.3.0)
+            Show All Batteries for macOS (v1.5.0)
 
             Options:
               --startup, --minimized      Launch silently into the menu bar
@@ -138,6 +138,36 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private lazy var noticeManager = LowBatteryNoticeManager { [weak self] device in
         self?.inspectDevice(device)
     }
+    private lazy var inlineStripController = InlineBatteryStripController(
+        onStripClicked: { [weak self] anchorView in
+            self?.handleInlineStripClicked(anchorView: anchorView)
+        },
+        onOpenDashboard: { [weak self] in
+            self?.store.navigateBackToDashboard()
+            self?.showMainWindow()
+        },
+        onRefresh: { [weak self] in
+            self?.store.refreshNow(forceProfiler: true)
+        },
+        onResetPosition: { [weak self] in
+            self?.store.updateSettings(statusMessage: "Inline strip position reset") {
+                $0.inlineStripRightOffsetDip = nil
+            }
+        },
+        onOpenSettings: { [weak self] in
+            self?.menuOpenSettings()
+        },
+        onHideStrip: { [weak self] in
+            self?.store.updateSettings(statusMessage: "Inline strip hidden") {
+                $0.inlineBatteryStripEnabled = false
+            }
+        },
+        onRightOffsetCommitted: { [weak self] offset in
+            self?.store.updateSettings(statusMessage: "Inline strip position saved") {
+                $0.inlineStripRightOffsetDip = offset
+            }
+        }
+    )
 
     private var mainWindow: NSWindow?
     private var statusItem: NSStatusItem?
@@ -172,6 +202,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         store.onTrayNeedsUpdate = { [weak self] in
             self?.updateStatusItem()
         }
+        store.onInlineStripNeedsUpdate = { [weak self] in
+            self?.updateInlineStrip()
+        }
         store.onAlertsGenerated = { [weak self] alerts in
             guard let self else { return }
             self.noticeManager.show(alerts: alerts, playCriticalSound: self.store.settings.playCriticalAlertSound)
@@ -182,9 +215,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 currentDevices: devices,
                 gentleThreshold: self.store.settings.gentleThresholdPercent
             )
+            self.inlineStripController.refreshFullscreenState()
         }
 
         setupStatusItem()
+        updateInlineStrip()
         setupPowerAndLockObservers()
 
         instanceLock.observeActivationRequests { [weak self] in
@@ -237,6 +272,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         workspacePowerObservers.removeAll()
+        inlineStripController.close()
         noticeManager.closeAll()
         store.stopMonitoring()
         instanceLock.release()
@@ -252,32 +288,39 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func setupPowerAndLockObservers() {
         let wsCenter = NSWorkspace.shared.notificationCenter
-        let sleepNames: [NSNotification.Name] = [
-            NSWorkspace.screensDidSleepNotification,
-            NSWorkspace.willSleepNotification
-        ]
-        for name in sleepNames {
-            workspacePowerObservers.append(wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.isScreenSleeping = true
-                    self.store.updateActivityState(paused: true)
-                }
-            })
-        }
-        let wakeNames: [NSNotification.Name] = [
-            NSWorkspace.screensDidWakeNotification,
-            NSWorkspace.didWakeNotification
-        ]
-        for name in wakeNames {
-            workspacePowerObservers.append(wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.isScreenSleeping = false
-                    self.store.updateActivityState(paused: self.isScreenSleeping || self.isScreenLocked)
-                }
-            })
-        }
+        workspacePowerObservers.append(wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScreenSleeping = true
+                self.store.updateActivityState(paused: true)
+            }
+        })
+        workspacePowerObservers.append(wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScreenSleeping = false
+                self.store.updateActivityState(paused: self.isScreenSleeping || self.isScreenLocked)
+            }
+        })
+        workspacePowerObservers.append(wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScreenSleeping = false
+                self.store.updateActivityState(paused: self.isScreenLocked)
+            }
+        })
 
         let distCenter = DistributedNotificationCenter.default()
         screenLockObservers.append(distCenter.addObserver(
@@ -477,6 +520,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
         let isLight = isMenuBarLight()
+        let lightChanged = lastMenuBarIsLight != isLight
         lastMenuBarIsLight = isLight
         let state = store.currentTrayIconState(isLightMenuBar: isLight)
         let newImage = trayRenderer.icon(for: state)
@@ -492,6 +536,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if newTooltip != lastTrayTooltip {
             button.toolTip = newTooltip
             lastTrayTooltip = newTooltip
+        }
+        if lightChanged {
+            updateInlineStrip(forceRebuild: true)
+        }
+    }
+
+    private func updateInlineStrip(forceRebuild: Bool = false) {
+        inlineStripController.update(
+            settings: store.settings,
+            devices: store.liveDevices,
+            isLightMenuBar: isMenuBarLight(),
+            forceRebuild: forceRebuild
+        )
+    }
+
+    private func handleInlineStripClicked(anchorView: NSView) {
+        if store.settings.inlineStripClickAction.caseInsensitiveCompare(AppSettings.stripClickOpenDashboard) == .orderedSame {
+            showMainWindow()
+        } else {
+            togglePopover(relativeTo: anchorView)
         }
     }
 
@@ -511,7 +575,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    private func togglePopover() {
+    private func togglePopover(relativeTo anchorView: NSView? = nil) {
         if let pop = popover, pop.isShown {
             closePopover()
             return
@@ -519,11 +583,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if Date().timeIntervalSince(lastPopoverCloseTime) < 0.22 {
             return
         }
-        guard let button = statusItem?.button else { return }
+        guard let targetView = anchorView ?? statusItem?.button else { return }
 
         let pop = popover ?? makePopover()
         applyThemeAppearance(store.settings.resolvedThemeMode)
-        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        pop.show(relativeTo: targetView.bounds, of: targetView, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
         store.updateActivityState(popoverOpen: true, refreshIfForeground: true)
     }
@@ -588,6 +652,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         fullToggle.target = self
         fullToggle.state = store.settings.fullChargeNoticesEnabled ? .on : .off
         menu.addItem(fullToggle)
+
+        let stripToggle = NSMenuItem(title: "Inline Battery Strip", action: #selector(toggleInlineBatteryStrip), keyEquivalent: "")
+        stripToggle.target = self
+        stripToggle.state = store.settings.inlineBatteryStripEnabled ? .on : .off
+        menu.addItem(stripToggle)
 
         let settingsItem = NSMenuItem(title: "Settings...", action: #selector(menuOpenSettings), keyEquivalent: "")
         settingsItem.target = self
@@ -698,8 +767,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    @objc private func toggleInlineBatteryStrip() {
+        store.updateSettings(statusMessage: "Inline battery strip updated") {
+            $0.inlineBatteryStripEnabled.toggle()
+        }
+    }
+
     @objc private func forceQuit() {
         isQuitting = true
+        inlineStripController.close()
         noticeManager.closeAll()
         store.stopMonitoring()
         NSApp.terminate(nil)

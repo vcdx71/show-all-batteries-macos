@@ -237,14 +237,19 @@ public enum AlertSelfTestRunner {
 
         check("8. Menu Bar Tray Icon Style State & Normalization") {
             let sample = [DeviceInfo(id: "t:tray", name: "MX Master 4", state: .connected, batteryPercent: 75)]
-            for raw in [AppSettings.trayStyleRetroCells, AppSettings.trayStyleFluentSpectrum, AppSettings.trayStyleClassicRainbow] {
+            for raw in [
+                AppSettings.trayStyleRetroCells,
+                AppSettings.trayStyleFluentSpectrum,
+                AppSettings.trayStyleMonochromeCells,
+                AppSettings.trayStyleClassicRainbow
+            ] {
                 let st = AppSettings(dynamicTrayIconEnabled: true, trayIconStyle: raw).normalized()
                 let parsed = TrayIconStyleKind.parse(st.trayIconStyle)
                 let dark = TrayIconState.compute(devices: sample, dynamicEnabled: true, style: parsed, isLightMenuBar: false)
                 let light = TrayIconState.compute(devices: sample, dynamicEnabled: true, style: parsed, isLightMenuBar: true)
                 try expect(dark.style == parsed && !dark.isLightMenuBar && light.isLightMenuBar && dark != light, "Tray state mismatch for \(raw)")
             }
-            return "PASS (RetroCells, FluentSpectrum, ClassicRainbow)"
+            return "PASS (RetroCells, FluentSpectrum, MonochromeCells, ClassicRainbow)"
         }
 
         let allPassed = results.allSatisfy(\.passed)

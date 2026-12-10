@@ -141,7 +141,7 @@ struct DeviceCardView: View {
                 .padding(.bottom, 8)
 
                 // Row 2: Device Name
-                Text(device.name)
+                Text(device.displayName)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(device.isInactive ? palette.textInactive : palette.textPrimary)
                     .lineLimit(1)
@@ -178,7 +178,7 @@ struct DeviceCardView: View {
                             .foregroundStyle(percentTextColor)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(device.effectiveBatteryTooltip ?? "\(device.name): \(device.batteryDisplayText)")
+                    .help(device.effectiveBatteryTooltip ?? "\(device.displayName): \(device.batteryDisplayText)")
 
                     Rectangle()
                         .fill(palette.divider)
@@ -251,6 +251,6 @@ struct DeviceCardView: View {
                 }
         )
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(device.name), \(device.stateDisplayText), \(device.batteryDisplayText)")
+        .accessibilityLabel("\(device.displayName), \(device.stateDisplayText), \(device.batteryDisplayText)")
     }
 }

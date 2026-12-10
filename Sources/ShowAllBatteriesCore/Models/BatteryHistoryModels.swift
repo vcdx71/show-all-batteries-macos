@@ -19,6 +19,111 @@ public struct BatterySample: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Recorded Mac sleep/suspend interval used to prevent multi-hour sleep gaps from
+/// distorting active discharge rate calculations and runtime ETAs.
+public struct SystemSleepGap: Codable, Sendable, Equatable, Hashable {
+    public let suspendUtc: Date
+    public let resumeUtc: Date
+
+    public init(suspendUtc: Date, resumeUtc: Date) {
+        self.suspendUtc = suspendUtc
+        self.resumeUtc = resumeUtc
+    }
+
+    public var duration: TimeInterval {
+        max(0, resumeUtc.timeIntervalSince(suspendUtc))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case suspendUtc = "s"
+        case resumeUtc = "r"
+    }
+}
+
+/// Lightweight persisted metadata and last-known battery snapshot for a device observed active,
+/// enabling the optional "Show Recently Inactive Devices" view (last 7 days) across restarts.
+public struct RecentDeviceSnapshot: Codable, Sendable, Equatable {
+    public var id: String
+    public var name: String
+    public var brand: String
+    public var category: DeviceCategory
+    public var connectionType: ConnectionType
+    public var connectionLabel: String
+    public var iconKey: String
+    public var colorName: String?
+    public var hardwareModelCode: String?
+    public var batteryPercent: Int?
+    public var leftBatteryPercent: Int?
+    public var rightBatteryPercent: Int?
+    public var caseBatteryPercent: Int?
+    public var relativeMaxCapacityPercent: Int?
+    public var chargeCycleCount: Int?
+    public var designedCycleCount: Int?
+    public var sortPriority: Int
+    public var lastSeenUtc: Date
+
+    public init(
+        id: String,
+        name: String,
+        brand: String = "",
+        category: DeviceCategory = .generic,
+        connectionType: ConnectionType = .wirelessReceiver,
+        connectionLabel: String = "",
+        iconKey: String = "generic",
+        colorName: String? = nil,
+        hardwareModelCode: String? = nil,
+        batteryPercent: Int? = nil,
+        leftBatteryPercent: Int? = nil,
+        rightBatteryPercent: Int? = nil,
+        caseBatteryPercent: Int? = nil,
+        relativeMaxCapacityPercent: Int? = nil,
+        chargeCycleCount: Int? = nil,
+        designedCycleCount: Int? = nil,
+        sortPriority: Int = 100,
+        lastSeenUtc: Date
+    ) {
+        self.id = id
+        self.name = name
+        self.brand = brand
+        self.category = category
+        self.connectionType = connectionType
+        self.connectionLabel = connectionLabel
+        self.iconKey = iconKey
+        self.colorName = colorName
+        self.hardwareModelCode = hardwareModelCode
+        self.batteryPercent = batteryPercent
+        self.leftBatteryPercent = leftBatteryPercent
+        self.rightBatteryPercent = rightBatteryPercent
+        self.caseBatteryPercent = caseBatteryPercent
+        self.relativeMaxCapacityPercent = relativeMaxCapacityPercent
+        self.chargeCycleCount = chargeCycleCount
+        self.designedCycleCount = designedCycleCount
+        self.sortPriority = sortPriority
+        self.lastSeenUtc = lastSeenUtc
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id = "id"
+        case name = "name"
+        case brand = "brand"
+        case category = "cat"
+        case connectionType = "conn"
+        case connectionLabel = "connLabel"
+        case iconKey = "icon"
+        case colorName = "color"
+        case hardwareModelCode = "model"
+        case batteryPercent = "pct"
+        case leftBatteryPercent = "l"
+        case rightBatteryPercent = "r"
+        case caseBatteryPercent = "case"
+        case relativeMaxCapacityPercent = "cap"
+        case chargeCycleCount = "cyc"
+        case designedCycleCount = "dcyc"
+        case sortPriority = "prio"
+        case lastSeenUtc = "seen"
+    }
+}
+
 public enum BatteryHistoryRange: String, CaseIterable, Sendable, Hashable {
     case hours24 = "24H"
     case days7 = "7D"

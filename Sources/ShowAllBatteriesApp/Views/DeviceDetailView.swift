@@ -7,6 +7,9 @@ struct DeviceDetailView: View {
     let scrollToCompanionAlerts: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isEditingAlias = false
+    @State private var aliasDraft = ""
+    @FocusState private var aliasFieldFocused: Bool
     private var palette: ThemePalette { ThemePalette.resolve(colorScheme) }
 
     private var samples: [BatterySample] {
@@ -58,6 +61,7 @@ struct DeviceDetailView: View {
                 .padding(.bottom, 28)
             }
             .onAppear {
+                isEditingAlias = false
                 store.reloadDetailCompanionSources(for: device)
                 if scrollToCompanionAlerts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -66,6 +70,9 @@ struct DeviceDetailView: View {
                         }
                     }
                 }
+            }
+            .onChange(of: device.id) { _, _ in
+                isEditingAlias = false
             }
         }
     }
@@ -89,7 +96,7 @@ struct DeviceDetailView: View {
                     .font(.system(size: 22, weight: .regular))
                     .foregroundStyle(palette.textTertiary)
 
-                Text(device.name)
+                Text(device.displayName)
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
@@ -164,9 +171,82 @@ struct DeviceDetailView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
 
-                Text(device.name)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary)
+                // Editable Display Name + Hardware Name Subtitle
+                VStack(alignment: .leading, spacing: 3) {
+                    if isEditingAlias {
+                        HStack(spacing: 8) {
+                            TextField(device.hardwareName, text: $aliasDraft)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(palette.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(palette.controlFill)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .strokeBorder(palette.accentSoftBorder, lineWidth: 1.2)
+                                        )
+                                )
+                                .focused($aliasFieldFocused)
+                                .onChange(of: aliasDraft) { _, newValue in
+                                    if newValue.count > AppSettings.maxDeviceAliasLength {
+                                        aliasDraft = String(newValue.prefix(AppSettings.maxDeviceAliasLength))
+                                    }
+                                }
+                                .onSubmit { commitAliasEdit() }
+                                .onExitCommand { cancelAliasEdit() }
+
+                            Button("Save") { commitAliasEdit() }
+                                .buttonStyle(FluentActionButtonStyle(palette: palette, isAccent: true))
+
+                            Button("Cancel") { cancelAliasEdit() }
+                                .buttonStyle(FluentActionButtonStyle(palette: palette))
+                        }
+                    } else {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(device.displayName)
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(palette.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Button {
+                                startAliasEdit()
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(palette.controlFill)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .strokeBorder(palette.controlBorder, lineWidth: 1)
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Rename device (sets a custom display alias without changing hardware identity)")
+
+                            if device.hasCustomAlias {
+                                Button("Reset") {
+                                    store.saveDeviceAlias(nil, for: device)
+                                }
+                                .buttonStyle(FluentActionButtonStyle(palette: palette))
+                                .help("Restore hardware name (\(device.hardwareName))")
+                            }
+                        }
+                    }
+
+                    if device.hasCustomAlias {
+                        Text("Hardware name: \(device.hardwareName)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                }
 
                 HStack(spacing: 8) {
                     // State pill
@@ -227,7 +307,7 @@ struct DeviceDetailView: View {
 
                         Spacer()
 
-                        Text(device.effectiveEtaText ?? "Current Charge")
+                        Text(device.effectiveEtaText ?? device.chargeLevelCaptionText)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(device.isChargingState ? palette.chargingAccent : palette.textSecondary)
                             .lineLimit(1)
@@ -390,7 +470,7 @@ struct DeviceDetailView: View {
                 // 3 Runtime & Usage Insight Tiles
                 HStack(spacing: 12) {
                     insightTile(
-                        header: device.isChargingState ? "TIME TO FULL CHARGE" : "ESTIMATED RUNTIME",
+                        header: runtimeTileHeader,
                         rightBadge: nil,
                         value: runtimeTileValue,
                         valueColor: runtimeTileColor,
@@ -435,7 +515,19 @@ struct DeviceDetailView: View {
         return "\(samples.count) readings • Hover to inspect"
     }
 
+    private var runtimeTileHeader: String {
+        if device.isInactive { return "LAST SEEN" }
+        return device.isChargingState ? "TIME TO FULL CHARGE" : "ESTIMATED RUNTIME"
+    }
+
     private var runtimeTileValue: String {
+        if device.isInactive {
+            if let text = device.lastSeenText, !text.isEmpty {
+                let stripped = text.hasPrefix("Last seen ") ? String(text.dropFirst("Last seen ".count)) : text
+                return stripped.prefix(1).uppercased() + stripped.dropFirst()
+            }
+            return "Inactive"
+        }
         if device.isChargingState {
             if device.batteryPercent == 100 { return "Fully charged" }
             if let tip = device.chargingEtaTooltip {
@@ -450,12 +542,19 @@ struct DeviceDetailView: View {
     }
 
     private var runtimeTileColor: Color {
+        if device.isInactive { return palette.textSecondary }
         if device.isChargingState { return palette.chargingAccent }
         if (device.dischargeEtaText ?? insights.dischargeEtaText) != nil { return palette.runtimeBlue }
         return palette.textSecondary
     }
 
     private var runtimeTileSubtitle: String {
+        if device.isInactive {
+            if let seen = device.lastSeenUtc {
+                return "Observed \(Self.lastSeenDateFormatter.string(from: seen)) • last known charge"
+            }
+            return "Wake or reconnect device to read live battery"
+        }
         if device.isChargingState {
             return device.batteryPercent == 100
                 ? "Battery reached 100% — ready to unplug"
@@ -466,6 +565,31 @@ struct DeviceDetailView: View {
         }
         return "Needs 15+ min and ≥2% discharge to project runtime"
     }
+
+    private func startAliasEdit() {
+        aliasDraft = device.displayName
+        isEditingAlias = true
+        DispatchQueue.main.async {
+            aliasFieldFocused = true
+        }
+    }
+
+    private func commitAliasEdit() {
+        store.saveDeviceAlias(aliasDraft, for: device)
+        isEditingAlias = false
+        aliasFieldFocused = false
+    }
+
+    private func cancelAliasEdit() {
+        isEditingAlias = false
+        aliasFieldFocused = false
+    }
+
+    private static let lastSeenDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, h:mm a"
+        return f
+    }()
 
     private func insightTile(
         header: String,
@@ -558,7 +682,7 @@ struct DeviceDetailView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 if sources.isEmpty {
-                    Text("No conflicting companion apps detected on this Mac for \(device.name).")
+                    Text("No conflicting companion apps detected on this Mac for \(device.displayName).")
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.textSecondary)
                         .padding(.vertical, 6)
