@@ -111,7 +111,7 @@ final class RawHidHelper {
         _ = ready.wait(timeout: .now() + .milliseconds(500))
     }
 
-    func sendAndMatch(_ payload: [UInt8], cmd: UInt8, sub: UInt8, timeoutMs: Int = 500) -> [UInt8]? {
+    func sendAndMatch(_ payload: [UInt8], cmd: UInt8, sub: UInt8, timeoutMs: Int = 1200) -> [UInt8]? {
         cond.lock(); queue.removeAll(); cond.unlock()
         var pkt = [UInt8](repeating: 0, count: 32)
         for i in 0..<min(payload.count, 32) { pkt[i] = payload[i] }
@@ -165,7 +165,9 @@ guard let hid = RawHidHelper(device: target) else {
 }
 defer { hid.close() }
 
-guard let before = hid.sendAndMatch([0xA7, 0x0B], cmd: 0xA7, sub: 0x0B), before.count >= 7 else {
+let before = hid.sendAndMatch([0xA7, 0x0B], cmd: 0xA7, sub: 0x0B)
+    ?? hid.sendAndMatch([0xA7, 0x0B], cmd: 0xA7, sub: 0x0B)
+guard let before, before.count >= 7 else {
     fputs("Error: No response to sleep timer read (0xA7 0x0B). Tap a key on the keyboard to wake it and retry.\n", stderr)
     exit(1)
 }

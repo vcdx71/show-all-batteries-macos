@@ -28,9 +28,9 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
 
     /// Conservative RF polling defaults: `0xB2` is receiver-local (zero RF), while `0xA4` wakes
     /// the keyboard's STM32 MCU out of `PM_STOP` via `WIRELESS_TO_MCU_INT_PIN` for 3 seconds.
-    /// Throttling `0xA4` to once per 5 min while typing (and 0/hr while idle) cuts MCU duty cycle
-    /// from >60% down to <=1% active / 0% idle.
-    public static let defaultDischargingPollInterval: TimeInterval = 300.0
+    /// Throttling `0xA4` to once per 15 min while typing (and 0/hr while idle) keeps active MCU
+    /// overhead negligible (<=4 RF queries/hr active, 0/hr idle).
+    public static let defaultDischargingPollInterval: TimeInterval = 900.0
     public static let defaultChargingPollInterval: TimeInterval = 60.0
     public static let defaultIdleSleepThreshold: TimeInterval = 60.0
     public static let defaultRawHidTimeoutMs: Int = 850

@@ -1083,6 +1083,9 @@ struct ShowAllBatteriesCoreTests {
 
     @Test("Keychron Link retains paired slot cache, throttles 0xA4 RF when idle, handles wake/timeouts, and smooths ADC jitter")
     func keychronSlotCacheThrottleAndSmoothing() {
+        // Default Keychron discharging interval is 15 min (900s) to minimize STM32 wakeups
+        #expect(KeychronHidProvider.defaultDischargingPollInterval == 900.0)
+
         // Rolling 3-sample median smoothing removes isolated cold-wake ADC sag while tracking real drops
         #expect(KeychronHidProvider.smoothedBatteryPercent(samples: [61]) == 61)
         #expect(KeychronHidProvider.smoothedBatteryPercent(samples: [61, 61, 57]) == 61)
