@@ -1,6 +1,6 @@
 # Show All Batteries for macOS
 
-A native Swift 6 / SwiftUI / AppKit macOS 15+ port of **[blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)** (`v1.4.0` + `v1.5.0`), created by **Blair ([@blarblarblar](https://github.com/blarblarblar))**.
+A native Swift 6 / SwiftUI / AppKit macOS 15+ port of **[blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)** (`v2.0.0`), created by **Blair ([@blarblarblar](https://github.com/blarblarblar))**.
 
 > **Huge credit to Blair ([@blarblarblar](https://github.com/blarblarblar))!**
 > Everything that makes this app great — the original design language, hardware protocol research (Logitech HID++, Razer 90-byte HID, Keychron Ultra-Link 8K & Raw HID, Apple Continuity BLE TLV decoding), colorway/SKU identity catalogs, 3-pose device artwork, CC/CV charging estimator, 30-day battery history & sleep-gap discharge insights, custom device aliases, 7-day recently inactive device history, low/full alert engine, companion app guidance, selectable tray icon styles (including Monochrome Cells), and the glanceable inline battery strip — comes directly from Blair's original Windows 11 project at **[github.com/blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries)**. This repository is strictly a macOS port published with Blair's permission so Mac users can enjoy the same experience natively. Please star and support the original repository!
@@ -9,7 +9,7 @@ Monitors live battery levels, charging status, CC/CV time-to-full estimates, rol
 
 ## Credits & Upstream Attribution
 
-- **Original Author & Creator:** **Blair ([@blarblarblar](https://github.com/blarblarblar))** — author of [blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries) (synced through `v1.4.0` + `v1.5.0` `main` @ `5817211`).
+- **Original Author & Creator:** **Blair ([@blarblarblar](https://github.com/blarblarblar))** — author of [blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries) (synced through `v2.0.0` @ `6a1d844`).
 - **Original Assets & Artwork:** All device artwork PNGs (`Sources/ShowAllBatteriesCore/Resources/Devices/`) and the app icon (`app_icon.png`) originate from `blarblarblar/show-all-batteries` and belong to the upstream project (included here with permission).
 - **Upstream License Note:** Upstream currently does not ship a `LICENSE` file; please check [blarblarblar/show-all-batteries](https://github.com/blarblarblar/show-all-batteries) or reach out to `@blarblarblar` before redistributing derived work or artwork.
 

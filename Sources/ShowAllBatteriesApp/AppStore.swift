@@ -236,6 +236,7 @@ final class AppStore {
         }
         hotplugMonitor.stop()
         monitor.stop()
+        settingsService.flush()
     }
 
     func refreshNow(forceProfiler: Bool = true) {
@@ -390,14 +391,14 @@ final class AppStore {
             list.removeAll { $0 == lower }
         }
         settings.mutedCompanionSourceIds = list.sorted()
-        settingsService.save(settings)
+        settingsService.saveAsync(settings)
     }
 
     private func markCompanionBannerDismissed(for canonicalKey: String) {
         let lower = canonicalKey.lowercased()
         if !settings.dismissedCompanionBannerDeviceKeys.contains(where: { $0.caseInsensitiveCompare(lower) == .orderedSame }) {
             settings.dismissedCompanionBannerDeviceKeys.append(lower)
-            settingsService.save(settings)
+            settingsService.saveAsync(settings)
         }
     }
 
@@ -464,7 +465,7 @@ final class AppStore {
         let oldAliases = settings.customDeviceAliases
         mutate(&settings)
         settings.normalize()
-        settingsService.save(settings)
+        settingsService.saveAsync(settings)
         alertService.applySettings(settings)
         includeMacBatteryBox.set(settings.includeMacBattery)
         showSleepingDonglesBox.set(settings.showSleepingDongleDevices)
@@ -494,7 +495,7 @@ final class AppStore {
     func setStartAtLogin(_ enabled: Bool) {
         let res = StartupRegistrationService.setEnabled(enabled)
         settings.startAtLogin = res.ok ? enabled : StartupRegistrationService.isEnabled()
-        settingsService.save(settings)
+        settingsService.saveAsync(settings)
         saveStatusText = "\(res.message) • \(Self.timeFormatter.string(from: Date()))"
     }
 

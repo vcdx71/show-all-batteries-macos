@@ -64,6 +64,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
     private var isPausedState = false
     private var isSuspendedState = false
     private var wakeRefreshPending = false
+    private var wakeRefreshGeneration: UInt64 = 0
     private var hasCompletedPollState = false
     private var lastPollUtcState = Date.distantPast
     private var isPolling = false
@@ -256,6 +257,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
             guard !stopped else { return nil }
             isSuspendedState = true
             wakeRefreshPending = false
+            wakeRefreshGeneration &+= 1
             hotplugWorkItem?.cancel()
             hotplugWorkItem = nil
             wakeWorkItem?.cancel()
@@ -286,6 +288,8 @@ public final class DeviceMonitorService: @unchecked Sendable {
                 return (false, started, isPausedState, currentPollIntervalLocked(), nil)
             }
             wakeRefreshPending = true
+            wakeRefreshGeneration &+= 1
+            let generation = wakeRefreshGeneration
             hotplugWorkItem?.cancel()
             hotplugWorkItem = nil
             wakeWorkItem?.cancel()
@@ -293,17 +297,25 @@ public final class DeviceMonitorService: @unchecked Sendable {
             let item = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 let (shouldRun, btProvider): (Bool, BluetoothBatteryProvider?) = self.lock.withLock {
-                    guard !self.stopped && !self.isSuspendedState else {
-                        self.wakeRefreshPending = false
+                    guard !self.stopped && !self.isSuspendedState && self.wakeRefreshGeneration == generation else {
+                        if self.wakeRefreshGeneration == generation {
+                            self.wakeRefreshPending = false
+                        }
                         return (false, nil)
                     }
-                    self.wakeRefreshPending = false
                     let bt = self.providers?.compactMap { $0 as? BluetoothBatteryProvider }.first
                     return (true, bt)
                 }
                 guard shouldRun else { return }
                 btProvider?.forceRefreshProfilerCache()
                 Task.detached(priority: .utility) { [weak self] in
+                    defer {
+                        self?.lock.withLock {
+                            if self?.wakeRefreshGeneration == generation {
+                                self?.wakeRefreshPending = false
+                            }
+                        }
+                    }
                     _ = await self?.refreshNow(forceProfilerRefresh: true, forceDeviceRefresh: true)
                 }
             }
@@ -1100,6 +1112,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
         wakeWorkItem?.cancel()
         wakeWorkItem = nil
         wakeRefreshPending = false
+        wakeRefreshGeneration &+= 1
         let activeProviders = providers
         providers = nil
         lock.unlock()

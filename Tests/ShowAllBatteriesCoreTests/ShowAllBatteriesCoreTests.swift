@@ -1694,4 +1694,84 @@ struct ShowAllBatteriesCoreTests {
         let monoLight = TrayIconState.compute(devices: [dev], dynamicEnabled: true, style: .monochromeCells, isLightMenuBar: true)
         #expect(monoDark.style == .monochromeCells && monoLight.style == .monochromeCells && monoDark != monoLight)
     }
+
+    @Test("SettingsService saveAsync coalesces latest-wins writes off-thread and flushes on load/save")
+    func settingsServiceAsyncLatestWinsAndFlush() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sab-settings-async-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let svc = SettingsService(customFileURL: tmp)
+        for pct in 15...35 {
+            var s = AppSettings.createDefaults()
+            s.gentleThresholdPercent = pct
+            s.trayIconStyle = AppSettings.trayStyleMonochromeCells
+            svc.saveAsync(s)
+        }
+
+        // load() flushes queued background saves so the final latest-wins mutation is always observed
+        let loaded = svc.load()
+        #expect(loaded.gentleThresholdPercent == 35)
+        #expect(loaded.trayIconStyle == AppSettings.trayStyleMonochromeCells)
+
+        // Synchronous save() after saveAsync() flushes first and commits the synchronous value
+        var asyncPending = AppSettings.createDefaults()
+        asyncPending.gentleThresholdPercent = 20
+        svc.saveAsync(asyncPending)
+
+        var syncFinal = AppSettings.createDefaults()
+        syncFinal.gentleThresholdPercent = 28
+        #expect(svc.save(syncFinal))
+        #expect(svc.load().gentleThresholdPercent == 28)
+    }
+
+    @Test("DeviceMonitorService keeps wakeRefreshPending active across wake scan to absorb trailing hotplug storms")
+    func wakeRefreshAbsorbsTrailingHotplugStormDuringExecution() async throws {
+        final class SlowCountingProvider: DeviceProvider, @unchecked Sendable {
+            let providerName = "SlowWakeTest"
+            private let lock = NSLock()
+            private var count = 0
+
+            var pollCount: Int {
+                lock.withLock { count }
+            }
+
+            func pollDevices() async -> [DeviceInfo] {
+                lock.withLock { count += 1 }
+                try? await Task.sleep(for: .milliseconds(200))
+                return [
+                    DeviceInfo(id: "wake:mx4", name: "MX Master 4", brand: "Logitech", category: .mouse, state: .connected, batteryPercent: 80)
+                ]
+            }
+        }
+
+        let provider = SlowCountingProvider()
+        let monitor = DeviceMonitorService(
+            providers: [provider],
+            hideInactiveDevices: true,
+            historyService: BatteryHistoryService(persistToDisk: false),
+            wakeRefreshDelay: 0.05
+        )
+        defer { monitor.stop() }
+
+        let now = Date()
+        monitor.notifySystemSuspend(nowUtc: now)
+        monitor.notifySystemResume(nowUtc: now.addingTimeInterval(10))
+
+        // Wait (without blocking the cooperative thread pool) until the coalesced wake scan enters pollDevices()
+        let deadline = Date().addingTimeInterval(2.0)
+        while provider.pollCount == 0 && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(provider.pollCount == 1)
+
+        // Fire trailing USB/BT hotplug storms while the wake scan is still in flight
+        monitor.notifyHardwareChanged()
+        monitor.notifyHardwareChanged()
+        monitor.notifyHardwareChanged()
+
+        // Wait well past both the 200ms poll duration and the 700ms hotplug debounce
+        try await Task.sleep(for: .milliseconds(1050))
+        #expect(provider.pollCount == 1)
+    }
 }
