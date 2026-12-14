@@ -1,6 +1,7 @@
 import AppKit
 import ShowAllBatteriesCore
 import SwiftUI
+import UserNotifications
 
 /// SwiftUI body for floating non-focus-stealing battery alert notices (Gentle, Critical, FullCharge).
 struct LowBatteryNoticeView: View {
@@ -122,47 +123,55 @@ struct LowBatteryNoticeView: View {
     }
 }
 
-/// Manages a top-right stack of non-focus-stealing floating `NSPanel` notices on macOS.
-/// Deduplicates by canonical device key, pauses auto-dismiss on hover, and auto-dismisses
-/// stale notices as soon as a device starts charging, disconnects, or recovers.
+/// Manages native macOS Notification Center (`UNUserNotificationCenter`) battery alerts
+/// (Gentle, Critical, and Full Charge).
+/// Registers the app in System Settings → Notifications on launch, deduplicates/escalates
+/// in-place by canonical device key, supports click-to-inspect, respects Focus / Do Not Disturb,
+/// and automatically clears delivered notifications once a device starts charging or recovers.
 @MainActor
-final class LowBatteryNoticeManager {
-    private final class ActiveNotice {
-        let canonicalKey: String
-        let alert: LowBatteryAlert
-        let panel: NSPanel
-        var remainingSeconds: Double
-        var isHovered = false
-        var isClosing = false
+final class LowBatteryNoticeManager: NSObject {
+    private static let categoryGentle = "SHOW_ALL_BATTERIES_GENTLE"
+    private static let categoryCritical = "SHOW_ALL_BATTERIES_CRITICAL"
+    private static let categoryFullCharge = "SHOW_ALL_BATTERIES_FULL_CHARGE"
+    private static let threadIdentifier = "com.vcdx71.ShowAllBatteries.batteryAlerts"
+    private nonisolated static let userInfoCanonicalKey = "canonicalKey"
 
-        init(canonicalKey: String, alert: LowBatteryAlert, panel: NSPanel, duration: Double) {
-            self.canonicalKey = canonicalKey
-            self.alert = alert
-            self.panel = panel
-            self.remainingSeconds = duration
-        }
-    }
-
-    private let edgeMarginRight: CGFloat = 16
-    private let edgeMarginTop: CGFloat = 14
-    private let stackSpacing: CGFloat = 8
-    private var notices: [ActiveNotice] = []
-    private var tickTimer: Timer?
     private let onInspectDevice: (DeviceInfo) -> Void
-    private var currentAppearance: NSAppearance?
+    private var deliveredAlertsByKey: [String: LowBatteryAlert] = [:]
+    private var isRegistered = false
 
     init(onInspectDevice: @escaping (DeviceInfo) -> Void) {
         self.onInspectDevice = onInspectDevice
+        super.init()
     }
 
-    func applyAppearance(_ appearance: NSAppearance?) {
-        currentAppearance = appearance
-        for n in notices {
-            n.panel.appearance = appearance
-        }
+    /// Registers `UNUserNotificationCenter` delegate, categories, and requests notification
+    /// authorization so Show All Batteries appears in System Settings → Notifications.
+    /// Safe no-op when running as an unbundled CLI executable.
+    func registerAndRequestAuthorization() {
+        guard StartupRegistrationService.isRunningFromAppBundle, !isRegistered else { return }
+        isRegistered = true
+
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+
+        let categories: Set<UNNotificationCategory> = [
+            UNNotificationCategory(identifier: Self.categoryGentle, actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.categoryCritical, actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.categoryFullCharge, actions: [], intentIdentifiers: [], options: [])
+        ]
+        center.setNotificationCategories(categories)
+
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    func applyAppearance(_: NSAppearance?) {
+        // Native macOS Notification Center adapts automatically to system appearance.
     }
 
     func show(alerts: [LowBatteryAlert], playCriticalSound: Bool) {
+        guard StartupRegistrationService.isRunningFromAppBundle, !alerts.isEmpty else { return }
+        registerAndRequestAuthorization()
         for alert in alerts {
             showSingle(alert, playCriticalSound: playCriticalSound)
         }
@@ -170,202 +179,127 @@ final class LowBatteryNoticeManager {
 
     private func showSingle(_ alert: LowBatteryAlert, playCriticalSound: Bool) {
         let key = DeviceKeyNormalizer.canonicalDeviceKey(for: alert.device).lowercased()
+        let identifier = Self.notificationIdentifier(for: key)
+        deliveredAlertsByKey[key] = alert
 
-        // Immediately replace existing notice for the same device (e.g. Gentle -> Critical escalation)
-        if let idx = notices.firstIndex(where: { $0.canonicalKey == key }) {
-            let old = notices.remove(at: idx)
-            old.panel.orderOut(nil)
-            old.panel.close()
+        let content = UNMutableNotificationContent()
+        content.title = "\(alert.device.displayName) — \(alert.batteryPercent)%"
+        content.body = Self.messageText(for: alert)
+        content.threadIdentifier = Self.threadIdentifier
+        content.userInfo = [Self.userInfoCanonicalKey: key]
+
+        switch alert.severity {
+        case .gentle:
+            content.categoryIdentifier = Self.categoryGentle
+            content.interruptionLevel = .active
+            content.sound = nil
+        case .critical:
+            content.categoryIdentifier = Self.categoryCritical
+            content.interruptionLevel = .timeSensitive
+            content.sound = playCriticalSound ? .default : nil
+        case .fullCharge:
+            content.categoryIdentifier = Self.categoryFullCharge
+            content.interruptionLevel = .active
+            content.sound = nil
         }
 
-        let duration: Double = switch alert.severity {
-        case .gentle: 9.0
-        case .critical: 14.0
-        case .fullCharge: 8.0
-        }
-
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 348, height: 68),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false // SwiftUI draws unified rounded shadow
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = false
-        panel.appearance = currentAppearance
-
-        let active = ActiveNotice(canonicalKey: key, alert: alert, panel: panel, duration: duration)
-
-        let view = LowBatteryNoticeView(
-            alert: alert,
-            onInspect: { [weak self] in
-                guard let self else { return }
-                self.onInspectDevice(alert.device)
-                self.dismissAnimated(key: key)
-            },
-            onDismiss: { [weak self] in
-                self?.dismissAnimated(key: key)
-            },
-            onHoverChanged: { hovering in
-                active.isHovered = hovering
-            }
-        )
-
-        let host = NSHostingView(rootView: view)
-        host.frame = NSRect(x: 0, y: 0, width: 348, height: 68)
-        panel.contentView = host
-
-        notices.append(active)
-        repositionAll(animateExisting: true, newlyAdded: active)
-
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-
-        let finalFrame = panel.frame
-        var startFrame = finalFrame
-        startFrame.origin.y += 14
-        panel.setFrame(startFrame, display: false)
-
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.24
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1.0
-            panel.animator().setFrame(finalFrame, display: true)
-        }
-
-        if alert.severity == .critical && playCriticalSound {
-            if let sound = NSSound(named: NSSound.Name("Sosumi")) ?? NSSound(named: NSSound.Name("Ping")) {
-                sound.play()
-            } else {
-                NSSound.beep()
-            }
-        }
-
-        ensureTimerRunning()
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { _ in }
     }
 
-    /// Auto-dismisses open notices once a device starts charging, recovers, disconnects, or unplugs.
+    /// Auto-dismisses delivered notifications once a device starts charging, recovers, disconnects, or unplugs.
     func dismissStaleNotices(currentDevices: [DeviceInfo], gentleThreshold: Int) {
-        guard !notices.isEmpty else { return }
+        guard StartupRegistrationService.isRunningFromAppBundle, !deliveredAlertsByKey.isEmpty else { return }
+
         let byKey = Dictionary(
             currentDevices.map { (DeviceKeyNormalizer.canonicalDeviceKey(for: $0).lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
         )
 
-        var toDismiss: [String] = []
-        for notice in notices where !notice.isClosing {
-            guard let dev = byKey[notice.canonicalKey], dev.isConnectedOrCharging else {
-                toDismiss.append(notice.canonicalKey)
+        var staleKeys: [String] = []
+        for (key, alert) in deliveredAlertsByKey {
+            guard let dev = byKey[key], dev.isConnectedOrCharging else {
+                staleKeys.append(key)
                 continue
             }
 
-            switch notice.alert.severity {
+            switch alert.severity {
             case .gentle, .critical:
                 if dev.isChargingState || dev.batteryPercent == nil || (dev.batteryPercent ?? 0) >= gentleThreshold {
-                    toDismiss.append(notice.canonicalKey)
+                    staleKeys.append(key)
                 }
             case .fullCharge:
                 if !dev.isChargingState {
-                    toDismiss.append(notice.canonicalKey)
+                    staleKeys.append(key)
                 }
             }
         }
 
-        for key in toDismiss {
-            dismissAnimated(key: key)
+        guard !staleKeys.isEmpty else { return }
+        let ids = staleKeys.map { Self.notificationIdentifier(for: $0) }
+        for key in staleKeys {
+            deliveredAlertsByKey.removeValue(forKey: key)
         }
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     func closeAll() {
-        tickTimer?.invalidate()
-        tickTimer = nil
-        for n in notices {
-            n.panel.orderOut(nil)
-            n.panel.close()
-        }
-        notices.removeAll()
+        let ids = deliveredAlertsByKey.keys.map { Self.notificationIdentifier(for: $0) }
+        deliveredAlertsByKey.removeAll()
+        guard StartupRegistrationService.isRunningFromAppBundle, !ids.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
-    private func dismissAnimated(key: String) {
-        guard let idx = notices.firstIndex(where: { $0.canonicalKey == key }) else { return }
-        let item = notices[idx]
-        guard !item.isClosing else { return }
-        item.isClosing = true
-        notices.remove(at: idx)
-        repositionAll(animateExisting: true, newlyAdded: nil)
-
-        var exitFrame = item.panel.frame
-        exitFrame.origin.y += 10
-
-        let panel = item.panel
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0.0
-            panel.animator().setFrame(exitFrame, display: true)
-        }, completionHandler: {
-            Task { @MainActor in
-                panel.orderOut(nil)
-                panel.close()
-            }
-        })
-
-        if notices.isEmpty {
-            tickTimer?.invalidate()
-            tickTimer = nil
-        }
+    private static func notificationIdentifier(for canonicalKey: String) -> String {
+        "battery.\(canonicalKey)"
     }
 
-    private func repositionAll(animateExisting: Bool, newlyAdded: ActiveNotice?) {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let vf = screen.visibleFrame
-        var cursorTopY = vf.maxY - edgeMarginTop
+    private static func messageText(for alert: LowBatteryAlert) -> String {
+        switch alert.severity {
+        case .gentle:
+            return "Low battery — charge soon"
+        case .critical:
+            return "Critically low — plug in now"
+        case .fullCharge:
+            let target = alert.thresholdPercent ?? 100
+            return target >= 100
+                ? "Fully charged — ready to unplug"
+                : "Reached \(target)% — ready to unplug"
+        }
+    }
+}
 
-        for notice in notices {
-            let size = notice.panel.frame.size
-            let target = NSRect(
-                x: vf.maxX - size.width - edgeMarginRight,
-                y: cursorTopY - size.height,
-                width: size.width,
-                height: size.height
-            )
-            cursorTopY -= (size.height + stackSpacing)
+extension LowBatteryNoticeManager: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        var options: UNNotificationPresentationOptions = [.banner, .list]
+        if notification.request.content.sound != nil {
+            options.insert(.sound)
+        }
+        completionHandler(options)
+    }
 
-            if notice === newlyAdded || !animateExisting {
-                notice.panel.setFrame(target, display: true)
-            } else {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.18
-                    notice.panel.animator().setFrame(target, display: true)
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let key = response.notification.request.content.userInfo[Self.userInfoCanonicalKey] as? String
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier, let key {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let alert = self.deliveredAlertsByKey.removeValue(forKey: key) {
+                    self.onInspectDevice(alert.device)
                 }
             }
         }
-    }
-
-    private func ensureTimerRunning() {
-        guard tickTimer == nil else { return }
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.onTick()
-            }
-        }
-    }
-
-    private func onTick() {
-        var expired: [String] = []
-        for notice in notices where !notice.isHovered && !notice.isClosing {
-            notice.remainingSeconds -= 0.2
-            if notice.remainingSeconds <= 0 {
-                expired.append(notice.canonicalKey)
-            }
-        }
-        for key in expired {
-            dismissAnimated(key: key)
-        }
+        completionHandler()
     }
 }

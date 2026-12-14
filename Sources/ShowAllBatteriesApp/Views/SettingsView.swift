@@ -423,7 +423,7 @@ struct SettingsView: View {
 
                             settingRow(
                                 title: "Play Alert Sound on Critical Battery",
-                                subtitle: "Play a subtle macOS alert tone when a critical notice pops up"
+                                subtitle: "Play the macOS alert sound when a critical notification arrives"
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { store.settings.playCriticalAlertSound },
@@ -433,6 +433,21 @@ struct SettingsView: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
+                            }
+
+                            Divider().overlay(palette.divider)
+
+                            settingRow(
+                                title: "macOS Notification Center",
+                                subtitle: "Delivered via native macOS Notifications (banners, sounds & Focus rules)"
+                            ) {
+                                Button("Open System Settings") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                         .opacity(store.settings.lowBatteryNoticesEnabled ? 1.0 : 0.48)

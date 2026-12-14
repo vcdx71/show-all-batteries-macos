@@ -219,6 +219,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
 
         setupStatusItem()
+        noticeManager.registerAndRequestAuthorization()
         updateInlineStrip()
         setupPowerAndLockObservers()
 
