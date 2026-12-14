@@ -167,6 +167,10 @@ final class TrayIconRenderer {
         let emptyCell = isLightMenuBar
             ? CGColor(srgbRed: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1F / 255.0, alpha: 30.0 / 255.0)
             : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 34.0 / 255.0)
+        // Dimmed interior fill when charging so the full-brightness lightning bolt reads effortlessly at 16 px
+        let chargingFill = isLightMenuBar
+            ? CGColor(srgbRed: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1F / 255.0, alpha: 105.0 / 255.0)
+            : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 115.0 / 255.0)
 
         let shellRect = CGRect(x: 1.5, y: 9.2, width: 25.4, height: 13.6)
         let xs: [CGFloat] = [3.8, 9.5, 15.2, 20.9]
@@ -175,20 +179,40 @@ final class TrayIconRenderer {
         let cellH: CGFloat = 9.2
 
         let clampedPct = min(max(fillPercent, 0), 100)
-        for i in 0..<4 {
-            let cellStart = Double(i) * 25.0
-            let cellFrac = min(max((Double(clampedPct) - cellStart) / 25.0, 0.0), 1.0)
-            let filled = cellFrac >= 0.35 || (i == 0 && clampedPct > 0)
+        if anyCharging {
+            // Smooth dimmed continuous fill behind the charging bolt (avoids 4 vertical bars colliding with bolt)
+            let innerX: CGFloat = 3.8
+            let innerY: CGFloat = 11.4
+            let innerMaxW: CGFloat = 20.7
+            let innerH: CGFloat = 9.2
+            let fillW = max(2.6, innerMaxW * CGFloat(min(max(clampedPct, 5), 100)) / 100.0)
+            let fillCornerR = min(1.5, fillW / 2.0)
 
-            let cellPath = CGPath(
-                roundedRect: CGRect(x: xs[i], y: cellY, width: cellW, height: cellH),
-                cornerWidth: 0.9,
-                cornerHeight: 0.9,
-                transform: nil
-            )
-            ctx.setFillColor(filled ? ink : emptyCell)
-            ctx.addPath(cellPath)
+            let trackPath = CGPath(roundedRect: CGRect(x: innerX, y: innerY, width: innerMaxW, height: innerH), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+            ctx.setFillColor(emptyCell)
+            ctx.addPath(trackPath)
             ctx.fillPath()
+
+            let fillPath = CGPath(roundedRect: CGRect(x: innerX, y: innerY, width: fillW, height: innerH), cornerWidth: fillCornerR, cornerHeight: fillCornerR, transform: nil)
+            ctx.setFillColor(chargingFill)
+            ctx.addPath(fillPath)
+            ctx.fillPath()
+        } else {
+            for i in 0..<4 {
+                let cellStart = Double(i) * 25.0
+                let cellFrac = min(max((Double(clampedPct) - cellStart) / 25.0, 0.0), 1.0)
+                let filled = cellFrac >= 0.35 || (i == 0 && clampedPct > 0)
+
+                let cellPath = CGPath(
+                    roundedRect: CGRect(x: xs[i], y: cellY, width: cellW, height: cellH),
+                    cornerWidth: 0.9,
+                    cornerHeight: 0.9,
+                    transform: nil
+                )
+                ctx.setFillColor(filled ? ink : emptyCell)
+                ctx.addPath(cellPath)
+                ctx.fillPath()
+            }
         }
 
         let shellPath = CGPath(roundedRect: shellRect, cornerWidth: 3.2, cornerHeight: 3.2, transform: nil)
@@ -400,34 +424,46 @@ final class TrayIconRenderer {
         }
     }
 
-    private func drawChargingBolt(ctx: CGContext, fill: CGColor, outline: CGColor, centerY: CGFloat) {
+    /// Draws a bold, tall macOS/Fluent-style charging lightning bolt centered on the battery body.
+    /// Uses a true transparent alpha cutout (`.clear` blend mode) so the bolt never collides with
+    /// underlying battery bars or leaves a mismatched opaque halo on Dark, Light, or translucent menu bars.
+    private func drawChargingBolt(ctx: CGContext, fill: CGColor, outline _: CGColor, centerY: CGFloat) {
         let dy = centerY - 16.0
         let bolt = CGMutablePath()
-        bolt.move(to: CGPoint(x: 15.4, y: 8.8 + dy))
-        bolt.addLine(to: CGPoint(x: 10.6, y: 16.4 + dy))
-        bolt.addLine(to: CGPoint(x: 14.0, y: 16.4 + dy))
-        bolt.addLine(to: CGPoint(x: 12.6, y: 23.2 + dy))
-        bolt.addLine(to: CGPoint(x: 17.6, y: 15.2 + dy))
-        bolt.addLine(to: CGPoint(x: 14.2, y: 15.2 + dy))
+        bolt.move(to: CGPoint(x: 16.2, y: 4.6 + dy))    // crisp top peak extending cleanly above shell
+        bolt.addLine(to: CGPoint(x: 9.2, y: 16.8 + dy))  // bold left shoulder
+        bolt.addLine(to: CGPoint(x: 13.8, y: 16.8 + dy)) // clean center step
+        bolt.addLine(to: CGPoint(x: 12.2, y: 27.4 + dy)) // crisp bottom tip extending cleanly below shell
+        bolt.addLine(to: CGPoint(x: 19.2, y: 14.8 + dy)) // bold right shoulder
+        bolt.addLine(to: CGPoint(x: 14.6, y: 14.8 + dy)) // clean center step
         bolt.closeSubpath()
 
-        ctx.setStrokeColor(outline)
-        ctx.setLineWidth(2.1)
+        // Punch a crisp true-transparent moat through underlying bars & shell borders
+        ctx.saveGState()
+        ctx.setBlendMode(.clear)
+        ctx.setLineWidth(3.3)
         ctx.setLineJoin(.round)
         ctx.setLineCap(.round)
         ctx.addPath(bolt)
-        ctx.strokePath()
+        ctx.drawPath(using: .fillStroke)
+        ctx.restoreGState()
 
+        // Paint razor-sharp solid bolt on top
         ctx.setFillColor(fill)
         ctx.addPath(bolt)
         ctx.fillPath()
     }
 
-    private func drawAlertDot(ctx: CGContext, dotColor: CGColor, haloColor: CGColor, cx: CGFloat, cy: CGFloat) {
+    private func drawAlertDot(ctx: CGContext, dotColor: CGColor, haloColor _: CGColor, cx: CGFloat, cy: CGFloat) {
         let outerR: CGFloat = 4.3
         let innerR: CGFloat = 2.9
-        ctx.setFillColor(haloColor)
+
+        // Punch a true-transparent cutout ring so the dot floats cleanly over any menu bar color
+        ctx.saveGState()
+        ctx.setBlendMode(.clear)
         ctx.fillEllipse(in: CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2))
+        ctx.restoreGState()
+
         ctx.setFillColor(dotColor)
         ctx.fillEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
     }

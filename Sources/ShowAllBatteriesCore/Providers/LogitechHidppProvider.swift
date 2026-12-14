@@ -5,7 +5,7 @@ import Foundation
 /// Reads receiver-side pairing tables (0xB5 via Short->Long reports) and caches
 /// resolved device metadata and feature indices so sleep cycles or Logi Options+
 /// contention never degrade device names or icons to generic placeholders.
-public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
+public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvider, @unchecked Sendable {
     public static let logitechVid: UInt16 = 0x046D
     public static let boltPid: UInt16 = 0xC548
     public static let swId: UInt8 = 0x0A
@@ -119,6 +119,7 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
     private let pairingRecheckInterval: TimeInterval
     private let idleSleepThreshold: TimeInterval
     private let idleSecondsProvider: @Sendable (DeviceCategory) -> TimeInterval?
+    private let policy: DeviceTelemetryPolicy
     private let lock = NSLock()
     private var knownSlotDevices: [String: CachedSlotDevice] = [:]
     private var emptySlotCheckedUtc: [String: Date] = [:]
@@ -142,6 +143,19 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
         self.pairingRecheckInterval = max(0, pairingRecheckInterval)
         self.idleSleepThreshold = max(0, idleSleepThreshold)
         self.idleSecondsProvider = idleSecondsProvider
+        self.policy = DeviceTelemetryPolicy(
+            providerName: "LogitechHidppProvider",
+            dischargingInterval: max(0, dischargingPollInterval),
+            chargingInterval: max(0, chargingPollInterval)
+        )
+    }
+
+    public func getIoTelemetrySnapshot() -> ProviderIoSnapshot {
+        policy.getSnapshot()
+    }
+
+    public func notifyWakeOrHotPlug(nowUtc: Date) {
+        policy.resetBackoffs(nowUtc: nowUtc)
     }
 
     public func pollDevices() async -> [DeviceInfo] {
@@ -159,6 +173,7 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
     public func pollSync(now: Date = Date(), forceRefresh: Bool = false) -> [DeviceInfo] {
         var results: [DeviceInfo] = []
         let hidDevices = transport.enumerateDevices(vendorId: Self.logitechVid)
+        policy.recordPassiveRead()
 
         // HID++ 2.0 Long Report (UsagePage 0xFF00, Usage 0x0002, or 20-byte output report)
         var longByPath: [String: HidDeviceDescriptor] = [:]
@@ -184,6 +199,7 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
         }
         knownDirectDevices = knownDirectDevices.filter { activeReceiverPaths.contains($0.key.lowercased()) }
         lock.unlock()
+        policy.evictMissingLifecycles(activeLifecycleKeys: activeReceiverPaths)
 
         for iface in longInterfaces {
             let isReceiver = iface.productId == Self.boltPid
@@ -272,6 +288,7 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
                 if !anySlotNeedsIO {
                     for entry in slotPlan {
                         if let cached = entry.cached {
+                            policy.recordCooldownSkip()
                             results.append(buildSlotDeviceInfo(cached, isOnline: cached.lastIsOnline, now: now))
                         }
                     }
@@ -308,9 +325,16 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
                 for entry in slotPlan {
                     if !entry.needPairing && !entry.needRf {
                         if let cached = entry.cached {
+                            policy.recordCooldownSkip()
                             results.append(buildSlotDeviceInfo(cached, isOnline: cached.lastIsOnline, now: now))
                         }
                         continue
+                    }
+                    if entry.needPairing {
+                        policy.recordActiveWrite(endpointTag: "hidpp_b5")
+                    }
+                    if entry.needRf {
+                        policy.recordActiveWrite(endpointTag: "hidpp_rf")
                     }
                     if let dev = querySlot(
                         longSession: longSession,
@@ -331,11 +355,13 @@ public final class LogitechHidppProvider: DeviceProvider, @unchecked Sendable {
                 let key = iface.devicePath.lowercased()
                 let existing = lock.withLock { knownDirectDevices[key] }
                 if let existing, !shouldPollDirectRf(existing, now: now, forceRefresh: forceRefresh) {
+                    policy.recordCooldownSkip()
                     if let info = buildDirectDeviceInfo(existing, connType: connType, connLabel: connLabel, now: now) {
                         results.append(info)
                     }
                     continue
                 }
+                policy.recordActiveWrite(endpointTag: "hidpp_direct")
 
                 guard let longSession = transport.openReadWrite(iface) else { continue }
                 defer { longSession.close() }

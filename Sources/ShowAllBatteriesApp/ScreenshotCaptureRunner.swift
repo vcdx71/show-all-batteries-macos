@@ -143,7 +143,9 @@ enum ScreenshotCaptureRunner {
             ("tray_spectrum_critical_light", .fluentSpectrum, 8, .critical, false, true),
             ("tray_monochrome_dark", .monochromeCells, 75, .normal, false, false),
             ("tray_monochrome_light", .monochromeCells, 75, .normal, false, true),
-            ("tray_monochrome_charging", .monochromeCells, 50, .normal, true, false),
+            ("tray_monochrome_charging_dark", .monochromeCells, 75, .normal, true, false),
+            ("tray_monochrome_charging_light", .monochromeCells, 75, .normal, true, true),
+            ("tray_retro_charging_dark", .retroCells, 75, .normal, true, false),
             ("tray_classic_dark", .classicRainbow, 75, .normal, false, false)
         ]
         for (name, style, pct, tier, chg, lightBar) in traySamples {

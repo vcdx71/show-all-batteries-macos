@@ -1774,4 +1774,183 @@ struct ShowAllBatteriesCoreTests {
         try await Task.sleep(for: .milliseconds(1050))
         #expect(provider.pollCount == 1)
     }
+
+    @Test("DeviceTelemetryPolicy enforces bounded contention/sleep backoffs, wake reset, and attach-scoped negative cache")
+    func deviceTelemetryPolicyBackoffAndNegativeCache() {
+        let policy = DeviceTelemetryPolicy(providerName: "TestProvider")
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+
+        // Initial poll allowed
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t0))
+
+        // Discharging success enforces 180s cooldown
+        policy.recordOutcome(lifecycleKey: "dev:1", targetKey: "dev:1:power", nowUtc: t0, outcome: .success, isCharging: false)
+        #expect(!policy.canPollActive(targetKey: "dev:1:power", nowUtc: t0.addingTimeInterval(60)))
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t0.addingTimeInterval(180)))
+
+        // Force bypass still honors 10s anti-spam floor
+        #expect(!policy.canPollActive(targetKey: "dev:1:power", nowUtc: t0.addingTimeInterval(5), forceBypassCooldown: true))
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t0.addingTimeInterval(10), forceBypassCooldown: true))
+
+        // Bounded contention backoff: 15s -> 30s -> 60s cap
+        let t1 = t0.addingTimeInterval(200)
+        policy.recordOutcome(lifecycleKey: "dev:1", targetKey: "dev:1:power", nowUtc: t1, outcome: .busyContention)
+        #expect(!policy.canPollActive(targetKey: "dev:1:power", nowUtc: t1.addingTimeInterval(14)))
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t1.addingTimeInterval(15)))
+
+        let t2 = t1.addingTimeInterval(15)
+        policy.recordOutcome(lifecycleKey: "dev:1", targetKey: "dev:1:power", nowUtc: t2, outcome: .busyContention)
+        #expect(!policy.canPollActive(targetKey: "dev:1:power", nowUtc: t2.addingTimeInterval(29)))
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t2.addingTimeInterval(30)))
+
+        // Bounded sleep backoff: 60s -> 120s -> 240s -> 300s cap
+        let t3 = t2.addingTimeInterval(40)
+        policy.recordOutcome(lifecycleKey: "dev:1", targetKey: "dev:1:power", nowUtc: t3, outcome: .asleepOrUnreachable)
+        #expect(!policy.canPollActive(targetKey: "dev:1:power", nowUtc: t3.addingTimeInterval(59)))
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t3.addingTimeInterval(60)))
+
+        // Negative capability cache persists across wake backoff reset, clears only on lifecycle eviction
+        policy.markCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4")
+        #expect(policy.isCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4"))
+
+        policy.resetBackoffs(nowUtc: t3.addingTimeInterval(15))
+        #expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: t3.addingTimeInterval(15)))
+        #expect(policy.isCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4"))
+
+        policy.evictMissingLifecycles(activeLifecycleKeys: [])
+        #expect(!policy.isCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4"))
+
+        policy.recordPassiveRead(count: 2)
+        policy.recordActiveWrite(endpointTag: "hidpp_rf", count: 3)
+        policy.recordTimeout()
+        let snap = policy.getSnapshot()
+        #expect(snap.activeWrites == 3)
+        #expect(snap.passiveReads == 2)
+        #expect(snap.contentionYields == 2)
+        #expect(snap.sleepBackoffs == 1)
+        #expect(snap.negativeCacheSkips == 2)
+        #expect(snap.timeouts == 1)
+        #expect(snap.formatDiagnosticLine().contains("TestProvider: activeWrites=3 (endpoints: hidpp_rf=3)"))
+    }
+
+    @Test("Passive Apple Continuity BLE hook fires on state transitions, rate-limits bursts, and preserves provider backoffs")
+    func passiveAppleBleHookAndBackoffPreservation() async throws {
+        let bt = BluetoothBatteryProvider(enableBleScanner: false)
+        defer { bt.stop() }
+
+        let base = Date(timeIntervalSince1970: 1_765_010_000)
+        let discharging = BluetoothBatteryProvider.ParsedAppleAudioPayload(batteryPercent: 80, isCharging: false, colorCode: 0x06)
+        let charging = BluetoothBatteryProvider.ParsedAppleAudioPayload(batteryPercent: 80, isCharging: true, colorCode: 0x06)
+
+        // First-seen fires
+        #expect(bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: discharging, rssi: -45, rawHex: "00", nowUtc: base))
+        // Steady-state duplicate does NOT fire
+        #expect(!bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: discharging, rssi: -46, rawHex: "00", nowUtc: base.addingTimeInterval(5)))
+        // Real charging transition outside 2s cooldown fires
+        #expect(bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: charging, rssi: -45, rawHex: "01", nowUtc: base.addingTimeInterval(10)))
+        // Rapid burst within 2s cooldown is suppressed
+        #expect(!bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: discharging, rssi: -45, rawHex: "00", nowUtc: base.addingTimeInterval(11)))
+
+        final class BackoffTrackingProvider: DeviceProvider, HardwareTelemetryProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _wakeCount = 0
+            private var _forceRefreshCount = 0
+            private var _pollCount = 0
+
+            var wakeCount: Int { lock.withLock { _wakeCount } }
+            var forceRefreshCount: Int { lock.withLock { _forceRefreshCount } }
+            var pollCount: Int { lock.withLock { _pollCount } }
+
+            func pollDevices() async -> [DeviceInfo] { await pollDevices(forceRefresh: false) }
+            func pollDevices(forceRefresh: Bool) async -> [DeviceInfo] {
+                lock.withLock {
+                    _pollCount += 1
+                    if forceRefresh { _forceRefreshCount += 1 }
+                }
+                return []
+            }
+            func getIoTelemetrySnapshot() -> ProviderIoSnapshot {
+                ProviderIoSnapshot(providerName: "BackoffTracker", activeWrites: 0, passiveReads: 1, cooldownSkips: 0, negativeCacheSkips: 0, contentionYields: 0, sleepBackoffs: 0, timeouts: 0, writesByEndpoint: [:])
+            }
+            func notifyWakeOrHotPlug(nowUtc: Date) {
+                lock.withLock { _wakeCount += 1 }
+            }
+        }
+
+        let tracker = BackoffTrackingProvider()
+        let monitor = DeviceMonitorService(
+            providers: [bt, tracker],
+            hideInactiveDevices: true,
+            historyService: BatteryHistoryService(persistToDisk: false)
+        )
+        defer { monitor.stop() }
+
+        // Passive BLE transition schedules a non-forced refresh and does NOT reset provider backoffs
+        monitor.notifyPassiveTelemetryChanged()
+        try await Task.sleep(for: .milliseconds(900))
+        #expect(tracker.pollCount >= 1)
+        #expect(tracker.forceRefreshCount == 0)
+        #expect(tracker.wakeCount == 0)
+        #expect(monitor.getHardwareIoTelemetrySnapshots().count == 2)
+    }
+
+    @Test("KeychronHidProvider skips 0xFF60 Raw HID for known stock ZMK Q11 Ultra 8K PIDs and reports Principle 0 telemetry")
+    func keychronKnownUnsupportedZmkNegativeCache() {
+        let ffc1Desc = HidDeviceDescriptor(
+            devicePath: "iokit:3434:d028:ffc1",
+            vendorId: 0x3434,
+            productId: 0xD028,
+            usagePage: 0xFFC1,
+            usage: 0x0001,
+            inputReportByteLength: 64,
+            outputReportByteLength: 64,
+            featureReportByteLength: 0,
+            product: "Keychron Ultra-Link 8K"
+        )
+        let rawDesc = HidDeviceDescriptor(
+            devicePath: "iokit:3434:d028:ff60",
+            vendorId: 0x3434,
+            productId: 0xD028,
+            usagePage: 0xFF60,
+            usage: 0x0061,
+            inputReportByteLength: 32,
+            outputReportByteLength: 32,
+            featureReportByteLength: 0,
+            product: "Keychron Ultra-Link 8K"
+        )
+
+        // Paired Q11 Ultra 8K (PID 0x12B0) connected on Ultra-Link 8K
+        var slotsResp = [UInt8](repeating: 0, count: 64)
+        slotsResp[0] = 0xB6
+        slotsResp[1] = 0x03
+        slotsResp[3] = 0x34; slotsResp[4] = 0x34 // VID 0x3434
+        slotsResp[5] = 0xB0; slotsResp[6] = 0x12 // PID 0x12B0 (Q11 Ultra 8K)
+        slotsResp[7] = 1                         // Connected
+
+        let ffc1Session = MockHidSession(descriptor: ffc1Desc)
+        ffc1Session.outputHandler = { req in
+            req.count >= 2 && req[0] == 0xB5 && req[1] == 0x03 ? [slotsResp] : []
+        }
+        let rawSession = MockHidSession(descriptor: rawDesc)
+        rawSession.outputHandler = { _ in [] }
+
+        let transport = MockHidTransport()
+        transport.descriptors = [ffc1Desc, rawDesc]
+        transport.sessionFactory = { desc in
+            if desc.devicePath == ffc1Desc.devicePath { return ffc1Session }
+            if desc.devicePath == rawDesc.devicePath { return rawSession }
+            return nil
+        }
+
+        let provider = KeychronHidProvider(transport: transport, idleSecondsProvider: { _ in 0 })
+        let devices = provider.pollSync(now: Date(), forceRefresh: true)
+        #expect(devices.count == 1)
+        #expect(devices[0].name == "Keychron Q11 Ultra 8K")
+        #expect(rawSession.writtenOutputs.isEmpty)
+
+        let snap = provider.getIoTelemetrySnapshot()
+        #expect(snap.passiveReads == 1)
+        #expect(snap.negativeCacheSkips >= 1)
+        #expect(snap.writesByEndpoint["rawhid_0xa4"] == nil)
+    }
 }

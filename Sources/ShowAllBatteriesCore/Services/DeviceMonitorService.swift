@@ -142,6 +142,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
         if let provided = providers {
             self.providers = provided
             self.providerFactory = { provided }
+            attachPassiveProviderHooks(provided)
         } else {
             self.providerFactory = {
                 [
@@ -160,12 +161,28 @@ public final class DeviceMonitorService: @unchecked Sendable {
     }
 
     private func ensureProvidersInitialized() -> [DeviceProvider] {
-        lock.lock()
-        defer { lock.unlock() }
-        if let existing = providers { return existing }
-        let created = providerFactory()
-        providers = created
-        return created
+        let (result, createdToAttach): ([DeviceProvider], [DeviceProvider]?) = lock.withLock {
+            if let existing = providers {
+                return (existing, nil)
+            }
+            let created = providerFactory()
+            providers = created
+            return (created, created)
+        }
+        if let createdToAttach {
+            attachPassiveProviderHooks(createdToAttach)
+        }
+        return result
+    }
+
+    private func attachPassiveProviderHooks(_ providerList: [DeviceProvider]) {
+        for p in providerList {
+            if let bt = p as? BluetoothBatteryProvider {
+                bt.onPassiveBeaconStateChanged = { [weak self] in
+                    self?.notifyPassiveTelemetryChanged()
+                }
+            }
+        }
     }
 
     public func start(startInForeground: Bool = true) {
@@ -280,6 +297,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
     /// duplicate wake notifications and post-wake USB/Bluetooth re-enumeration storms.
     public func notifySystemResume(nowUtc: Date = Date()) {
         history.recordSystemResume(utcNow: nowUtc)
+        notifyProvidersWakeOrHotPlug(nowUtc: nowUtc)
 
         let (shouldSchedule, isStarted, paused, interval, activeProviders): (Bool, Bool, Bool, TimeInterval, [DeviceProvider]?) = lock.withLock {
             guard !stopped else { return (false, false, false, Self.backgroundPollInterval, nil) }
@@ -341,6 +359,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
     }
 
     public func notifyHardwareChanged() {
+        notifyProvidersWakeOrHotPlug(nowUtc: Date())
         lock.lock()
         guard !stopped, !isSuspendedState else {
             lock.unlock()
@@ -364,6 +383,45 @@ public final class DeviceMonitorService: @unchecked Sendable {
 
         // 700 ms debounce so macOS finishes enumerating USB/Bluetooth HID interfaces
         timerQueue.asyncAfter(deadline: .now() + .milliseconds(700), execute: item)
+    }
+
+    /// Called when a passive OS/BLE event (such as an Apple Continuity charging beacon) reports a
+    /// real state transition. Schedules one debounced UI/cache refresh WITHOUT resetting any hardware
+    /// provider's Principle 0 rate-limits or sleep backoffs (zero extra RF/HID/GATT polls).
+    public func notifyPassiveTelemetryChanged() {
+        lock.lock()
+        guard !stopped, !isSuspendedState, !isPausedState else {
+            lock.unlock()
+            return
+        }
+        if wakeRefreshPending {
+            lock.unlock()
+            return
+        }
+        hotplugWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task.detached(priority: .utility) { [weak self] in
+                _ = await self?.refreshNow(forceProfilerRefresh: false, forceDeviceRefresh: false)
+            }
+        }
+        hotplugWorkItem = item
+        lock.unlock()
+
+        timerQueue.asyncAfter(deadline: .now() + .milliseconds(700), execute: item)
+    }
+
+    private func notifyProvidersWakeOrHotPlug(nowUtc: Date) {
+        let activeProviders = lock.withLock { providers }
+        activeProviders?.forEach { provider in
+            if let telemetryProvider = provider as? HardwareTelemetryProvider {
+                telemetryProvider.notifyWakeOrHotPlug(nowUtc: nowUtc)
+            }
+        }
+    }
+
+    public func getHardwareIoTelemetrySnapshots() -> [ProviderIoSnapshot] {
+        let activeProviders = lock.withLock { providers } ?? []
+        return activeProviders.compactMap { ($0 as? HardwareTelemetryProvider)?.getIoTelemetrySnapshot() }
     }
 
     /// Updates active custom device aliases (keyed by canonical device key) and immediately

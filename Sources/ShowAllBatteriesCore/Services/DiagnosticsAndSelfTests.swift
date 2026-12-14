@@ -71,6 +71,17 @@ public enum DiagnosticsRunner {
                 lines.append("  • \(b)")
             }
         }
+        lines.append("")
+
+        let ioTelemetry = monitor.getHardwareIoTelemetrySnapshots()
+        lines.append("--- Hardware I/O Telemetry (Principle 0 Audit) ---")
+        if ioTelemetry.isEmpty {
+            lines.append("  (none)")
+        } else {
+            for snap in ioTelemetry {
+                lines.append("  • \(snap.formatDiagnosticLine())")
+            }
+        }
 
         let report = lines.joined(separator: "\n") + "\n"
         let target = outputURL ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -250,6 +261,32 @@ public enum AlertSelfTestRunner {
                 try expect(dark.style == parsed && !dark.isLightMenuBar && light.isLightMenuBar && dark != light, "Tray state mismatch for \(raw)")
             }
             return "PASS (RetroCells, FluentSpectrum, MonochromeCells, ClassicRainbow)"
+        }
+
+        check("9. Passive Apple BLE State-Transition Hook & 2s Cooldown") {
+            let bt = BluetoothBatteryProvider(enableBleScanner: false)
+            defer { bt.stop() }
+            let discharging = BluetoothBatteryProvider.ParsedAppleAudioPayload(batteryPercent: 80, isCharging: false, colorCode: 0x06)
+            let charging = BluetoothBatteryProvider.ParsedAppleAudioPayload(batteryPercent: 80, isCharging: true, colorCode: 0x06)
+            let firstSeen = bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: discharging, rssi: -45, rawHex: "00", nowUtc: base)
+            let dupSteady = bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: discharging, rssi: -46, rawHex: "00", nowUtc: base.addingTimeInterval(5))
+            let pluggedIn = bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: charging, rssi: -45, rawHex: "01", nowUtc: base.addingTimeInterval(10))
+            let stormCooldown = bt.recordAppleBeaconFrame(modelId: 0x0A20, parsed: discharging, rssi: -45, rawHex: "00", nowUtc: base.addingTimeInterval(11))
+            try expect(firstSeen && !dupSteady && pluggedIn && !stormCooldown, "Passive Apple BLE hook transition/cooldown mismatch")
+            return "PASS (first-seen & charging transitions fire; steady-state duplicates & <2s bursts suppressed)"
+        }
+
+        check("10. Principle 0 DeviceTelemetryPolicy Backoff, Negative Cache & Wake Reset") {
+            let policy = DeviceTelemetryPolicy(providerName: "SelfTestProvider")
+            policy.recordOutcome(lifecycleKey: "dev:1", targetKey: "dev:1:power", nowUtc: base, outcome: .asleepOrUnreachable)
+            try expect(!policy.canPollActive(targetKey: "dev:1:power", nowUtc: base.addingTimeInterval(30)), "Expected 60s sleep backoff")
+            policy.resetBackoffs(nowUtc: base.addingTimeInterval(15))
+            try expect(policy.canPollActive(targetKey: "dev:1:power", nowUtc: base.addingTimeInterval(15)), "Expected wake reset after 10s anti-spam floor")
+            policy.markCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4")
+            try expect(policy.isCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4"), "Expected negative capability cache hit")
+            policy.evictMissingLifecycles(activeLifecycleKeys: [])
+            try expect(!policy.isCapabilityUnsupported(lifecycleKey: "dev:1", capability: "rawhid_0xa4"), "Expected negative cache eviction on unplug")
+            return "PASS (bounded backoff, wake reset, attach-scoped negative cache)"
         }
 
         let allPassed = results.allSatisfy(\.passed)

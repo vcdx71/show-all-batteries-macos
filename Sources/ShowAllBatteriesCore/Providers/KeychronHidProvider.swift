@@ -8,10 +8,18 @@ import Foundation
 ///    `0xB3` (`FR_GET_FW_VERSION`) receiver firmware string.
 ///  - When awake, probes optional `0xA4` Raw HID battery command once (for custom battery-enabled QMK firmware)
 ///    and caches unsupported devices so Keychron Launcher on `0xFF60` stays undisturbed.
-public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
+public final class KeychronHidProvider: DeviceProvider, HardwareTelemetryProvider, @unchecked Sendable {
     public static let keychronVid: UInt16 = 0x3434
     public static let ultraLink8kPid: UInt16 = 0xD028
     public static let keychronLinkPid: UInt16 = 0xD030
+    private static let capRawHidBattery0xA4 = "rawhid_0xa4"
+
+    /// Stock Keychron ZMK Ultra 8K models that do not expose `0xA4` battery telemetry over USB/2.4 GHz.
+    /// Never touch their `0xFF60` Raw HID interface so ZMK firmware & Keychron Launcher remain undisturbed.
+    public static let knownRawHidBatteryUnsupportedPids: Set<UInt16> = [
+        0x12B0, // Keychron Q11 Ultra 8K (Left / Central)
+        0x12B1  // Keychron Q11 Ultra 8K R (Right / Peripheral)
+    ]
 
     public static let reportIdInfoCmd: UInt8 = 0xB5
     public static let reportIdInfoResp: UInt8 = 0xB6
@@ -102,6 +110,7 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
     private let chargingPollInterval: TimeInterval
     private let idleSleepThreshold: TimeInterval
     private let idleSecondsProvider: @Sendable (DeviceCategory) -> TimeInterval?
+    private let policy: DeviceTelemetryPolicy
     private let lock = NSLock()
     private var slotStateByPid: [UInt16: SlotBatteryState] = [:]
     private var pairedSlotPidsByReceiverPath: [String: Set<UInt16>] = [:]
@@ -120,6 +129,36 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
         self.chargingPollInterval = max(0, chargingPollInterval)
         self.idleSleepThreshold = max(0, idleSleepThreshold)
         self.idleSecondsProvider = idleSecondsProvider
+        self.policy = DeviceTelemetryPolicy(
+            providerName: "KeychronHidProvider",
+            dischargingInterval: max(0, dischargingPollInterval),
+            chargingInterval: max(0, chargingPollInterval)
+        )
+    }
+
+    public func getIoTelemetrySnapshot() -> ProviderIoSnapshot {
+        policy.getSnapshot()
+    }
+
+    public func notifyWakeOrHotPlug(nowUtc: Date) {
+        policy.resetBackoffs(nowUtc: nowUtc)
+    }
+
+    private static func lifecycleKey(forPid pid: UInt16) -> String {
+        String(format: "kc:%04x", pid)
+    }
+
+    private func isRawHidBatteryUnsupported(pid: UInt16) -> Bool {
+        if Self.knownRawHidBatteryUnsupportedPids.contains(pid) {
+            policy.recordNegativeCacheSkip()
+            return true
+        }
+        let cachedUnsupported = lock.withLock { rawHidBatteryUnsupported.contains(pid) }
+        if cachedUnsupported {
+            policy.recordNegativeCacheSkip()
+            return true
+        }
+        return policy.isCapabilityUnsupported(lifecycleKey: Self.lifecycleKey(forPid: pid), capability: Self.capRawHidBattery0xA4)
     }
 
     public func pollDevices() async -> [DeviceInfo] {
@@ -137,20 +176,23 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
     public func pollSync(now: Date = Date(), forceRefresh: Bool = false) -> [DeviceInfo] {
         var results: [DeviceInfo] = []
         let hidDevices = transport.enumerateDevices(vendorId: Self.keychronVid)
+        policy.recordPassiveRead()
 
         let activePids = Set(hidDevices.map(\.productId))
         let activePaths = Set(hidDevices.map { $0.devicePath.lowercased() })
-        lock.withLock {
+        let retainedPids: Set<UInt16> = lock.withLock {
             pairedSlotPidsByReceiverPath = pairedSlotPidsByReceiverPath.filter { activePaths.contains($0.key) }
             receiverFirmwareByPath = receiverFirmwareByPath.filter { activePaths.contains($0.key) }
             // Preserve paired slot PIDs (e.g. K1 Max 0x0A10) while their receiver (e.g. 0xD030) stays attached.
-            var retainedPids = activePids
+            var retained = activePids
             for slotPids in pairedSlotPidsByReceiverPath.values {
-                retainedPids.formUnion(slotPids)
+                retained.formUnion(slotPids)
             }
-            slotStateByPid = slotStateByPid.filter { retainedPids.contains($0.key) }
-            rawHidBatteryUnsupported = rawHidBatteryUnsupported.filter { retainedPids.contains($0) }
+            slotStateByPid = slotStateByPid.filter { retained.contains($0.key) }
+            rawHidBatteryUnsupported = rawHidBatteryUnsupported.filter { retained.contains($0) }
+            return retained
         }
+        policy.evictMissingLifecycles(activeLifecycleKeys: Set(retainedPids.map(Self.lifecycleKey(forPid:))))
 
         // 1. Keychron Ultra-Link 8K Receiver(s) via Usage Page 0xFFC1
         var handledReceiverPids: Set<UInt16> = []
@@ -180,7 +222,6 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
             for slot in slots {
                 let meta = Self.resolvePairedModel(pid: slot.productId, desc: ffc1)
                 var state = lock.withLock { slotStateByPid[slot.productId] ?? SlotBatteryState() }
-                let unsupported = lock.withLock { rawHidBatteryUnsupported.contains(slot.productId) }
                 let wakeTransition = slot.isConnected && !state.wasConnected
                 var detail: String?
 
@@ -203,12 +244,20 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
                             if let pct = res.percent {
                                 recordBatterySample(pct, isCharging: res.isCharging, smooth: false, into: &state)
                             }
+                        } else {
+                            policy.recordCooldownSkip()
                         }
-                    } else if let sibling = rawHidSibling, !unsupported || forceRefresh {
-                        if wantRf {
-                            state.lastRfPollUtc = now
-                            let probe = tryQueryRawHidBattery0xA4(sibling)
-                            applyRawHidProbe(probe, pid: slot.productId, into: &state)
+                    } else if let sibling = rawHidSibling {
+                        let knownUnsupported = Self.knownRawHidBatteryUnsupportedPids.contains(slot.productId)
+                        let unsupported = knownUnsupported ? isRawHidBatteryUnsupported(pid: slot.productId) : (!forceRefresh && isRawHidBatteryUnsupported(pid: slot.productId))
+                        if !unsupported {
+                            if wantRf {
+                                state.lastRfPollUtc = now
+                                let probe = tryQueryRawHidBattery0xA4(sibling)
+                                applyRawHidProbe(probe, pid: slot.productId, now: now, into: &state)
+                            } else {
+                                policy.recordCooldownSkip()
+                            }
                         }
                     }
 
@@ -283,12 +332,13 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
                         for slot in linkResult.slots {
                             let meta = Self.resolvePairedModel(pid: slot.productId, desc: endpoint)
                             var state = lock.withLock { slotStateByPid[slot.productId] ?? SlotBatteryState() }
-                            let unsupported = lock.withLock { rawHidBatteryUnsupported.contains(slot.productId) }
                             let wakeTransition = slot.isConnected && !state.wasConnected
                             var detail: String?
 
                             if slot.isConnected {
-                                if !unsupported || forceRefresh {
+                                let knownUnsupported = Self.knownRawHidBatteryUnsupportedPids.contains(slot.productId)
+                                let unsupported = knownUnsupported ? isRawHidBatteryUnsupported(pid: slot.productId) : (!forceRefresh && isRawHidBatteryUnsupported(pid: slot.productId))
+                                if !unsupported {
                                     if wakeTransition {
                                         state.recentRawSamples.removeAll(keepingCapacity: true)
                                     }
@@ -301,8 +351,11 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
                                     )
                                     if wantRf {
                                         state.lastRfPollUtc = now
+                                        policy.recordActiveWrite(endpointTag: "rawhid_0xa4")
                                         let probe = Self.queryRawHidBattery0xA4(session: session, pktLen: pktLen)
-                                        applyRawHidProbe(probe, pid: slot.productId, into: &state)
+                                        applyRawHidProbe(probe, pid: slot.productId, now: now, into: &state)
+                                    } else {
+                                        policy.recordCooldownSkip()
                                     }
                                 }
                                 if state.lastPercent == nil && meta.category == .keyboard {
@@ -450,24 +503,46 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
         return now.timeIntervalSince(state.lastRfPollUtc) >= dischargingPollInterval
     }
 
-    private func applyRawHidProbe(_ probe: RawHidBatteryProbeResult, pid: UInt16, into state: inout SlotBatteryState) {
+    private func applyRawHidProbe(_ probe: RawHidBatteryProbeResult, pid: UInt16, now: Date, into state: inout SlotBatteryState) {
+        let lifecycleKey = Self.lifecycleKey(forPid: pid)
+        let targetKey = "\(lifecycleKey):rawhid_0xa4"
         switch probe {
         case .supported(let pct, let isCharging):
             state.hasConfirmed0xA4Support = true
             state.consecutive0xA4Timeouts = 0
             recordBatterySample(pct, isCharging: isCharging, smooth: true, into: &state)
             lock.withLock { _ = rawHidBatteryUnsupported.remove(pid) }
+            policy.recordOutcome(lifecycleKey: lifecycleKey, targetKey: targetKey, nowUtc: now, outcome: .success, isCharging: isCharging)
         case .explicitlyUnsupported:
             if !state.hasConfirmed0xA4Support {
                 lock.withLock { _ = rawHidBatteryUnsupported.insert(pid) }
+                policy.recordOutcome(
+                    lifecycleKey: lifecycleKey,
+                    targetKey: targetKey,
+                    nowUtc: now,
+                    outcome: .capabilityUnsupported,
+                    unsupportedCapability: Self.capRawHidBattery0xA4
+                )
             }
         case .timedOut:
+            policy.recordTimeout()
             // Transient PM_STOP wakeup timeout must never permanently blacklist a 0xA4-capable keyboard.
             if !state.hasConfirmed0xA4Support {
                 state.consecutive0xA4Timeouts += 1
                 if state.consecutive0xA4Timeouts >= Self.maxConsecutiveTimeoutsBeforeUnsupported {
                     lock.withLock { _ = rawHidBatteryUnsupported.insert(pid) }
+                    policy.recordOutcome(
+                        lifecycleKey: lifecycleKey,
+                        targetKey: targetKey,
+                        nowUtc: now,
+                        outcome: .capabilityUnsupported,
+                        unsupportedCapability: Self.capRawHidBattery0xA4
+                    )
+                } else {
+                    policy.recordOutcome(lifecycleKey: lifecycleKey, targetKey: targetKey, nowUtc: now, outcome: .asleepOrUnreachable)
                 }
+            } else {
+                policy.recordOutcome(lifecycleKey: lifecycleKey, targetKey: targetKey, nowUtc: now, outcome: .asleepOrUnreachable)
             }
         }
     }
@@ -572,7 +647,9 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
         session: HidDeviceSession,
         pktLen: Int
     ) -> (slots: [PairedSlotInfo], firmwareShort: String?) {
+        policy.recordActiveWrite(endpointTag: "rawhid_0xb2")
         guard let stateResp = Self.sendRecvRawHid(session: session, pktLen: pktLen, cmd: [0x00, Self.cmdLinkGetState], timeoutMs: 250) else {
+            policy.recordTimeout()
             return ([], nil)
         }
         let slots = Self.parseLinkGetStateSlots(stateResp)
@@ -580,11 +657,13 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
 
         let pathKey = rawHid.devicePath.lowercased()
         var fwShort = lock.withLock { receiverFirmwareByPath[pathKey] }
-        if fwShort == nil,
-           let fwResp = Self.sendRecvRawHid(session: session, pktLen: pktLen, cmd: [0x00, Self.cmdLinkGetFwVersion], timeoutMs: 220),
-           let parsed = Self.parseLinkFirmwareVersion(fwResp) {
-            fwShort = parsed
-            lock.withLock { receiverFirmwareByPath[pathKey] = parsed }
+        if fwShort == nil {
+            policy.recordActiveWrite(endpointTag: "rawhid_0xb3")
+            if let fwResp = Self.sendRecvRawHid(session: session, pktLen: pktLen, cmd: [0x00, Self.cmdLinkGetFwVersion], timeoutMs: 220),
+               let parsed = Self.parseLinkFirmwareVersion(fwResp) {
+                fwShort = parsed
+                lock.withLock { receiverFirmwareByPath[pathKey] = parsed }
+            }
         }
 
         return (slots, fwShort)
@@ -606,11 +685,13 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
         req[0] = Self.reportIdInfoCmd
         req[1] = Self.cmdRecvState
 
+        policy.recordActiveWrite(endpointTag: "ffc1_0xb5")
         guard let resp = session.setOutputReportAndRead(
             req,
             matcher: { $0.count >= 8 && $0[0] == Self.reportIdInfoResp && $0[1] == Self.cmdRecvState },
             timeoutMs: 350
         ) else {
+            policy.recordTimeout()
             return []
         }
 
@@ -625,11 +706,13 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
         req[0] = Self.reportIdMouseCmd
         req[1] = Self.cmdMouseStatus
 
+        policy.recordActiveWrite(endpointTag: "ffc1_0xb3")
         guard let resp = session.setOutputReportAndRead(
             req,
             matcher: { $0.count > 20 && $0[0] == Self.reportIdMouseResp && $0[1] == Self.cmdMouseStatus },
             timeoutMs: 350
         ) else {
+            policy.recordTimeout()
             return (nil, false)
         }
 
@@ -640,6 +723,7 @@ public final class KeychronHidProvider: DeviceProvider, @unchecked Sendable {
         let pktLen = max(33, rawHid.outputReportByteLength + (rawHid.outputReportByteLength == 32 ? 1 : 0))
         guard let session = transport.openReadWrite(rawHid) else { return .timedOut }
         defer { session.close() }
+        policy.recordActiveWrite(endpointTag: "rawhid_0xa4")
         return Self.queryRawHidBattery0xA4(session: session, pktLen: pktLen)
     }
 

@@ -4,7 +4,7 @@ import Foundation
 /// using the Razer 90-byte USB HID Feature Report protocol (Power Class 0x07: Battery 0x80, Charging 0x84).
 /// Strictly validates echoed transaction/class/command IDs and XOR CRC to prevent Synapse crosstalk
 /// from being misread as 0% battery, and ignores wireless 0x00 sleep/no-telemetry sentinel values.
-public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
+public final class RazerHidProvider: DeviceProvider, HardwareTelemetryProvider, @unchecked Sendable {
     public static let razerVid: UInt16 = 0x1532
     public static let defaultDischargingPollInterval: TimeInterval = 300.0
     public static let defaultChargingPollInterval: TimeInterval = 60.0
@@ -54,6 +54,7 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
     private let offlineRetryInterval: TimeInterval
     private let idleSleepThreshold: TimeInterval
     private let idleSecondsProvider: @Sendable (DeviceCategory) -> TimeInterval?
+    private let policy: DeviceTelemetryPolicy
     private let lock = NSLock()
     private var cachedState: [UInt16: CachedRazerState] = [:]
     private var workingTxId: [UInt16: UInt8] = [:]
@@ -74,6 +75,23 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
         self.offlineRetryInterval = max(0, offlineRetryInterval)
         self.idleSleepThreshold = max(0, idleSleepThreshold)
         self.idleSecondsProvider = idleSecondsProvider
+        self.policy = DeviceTelemetryPolicy(
+            providerName: "RazerHidProvider",
+            dischargingInterval: max(0, dischargingPollInterval),
+            chargingInterval: max(0, chargingPollInterval)
+        )
+    }
+
+    public func getIoTelemetrySnapshot() -> ProviderIoSnapshot {
+        policy.getSnapshot()
+    }
+
+    public func notifyWakeOrHotPlug(nowUtc: Date) {
+        policy.resetBackoffs(nowUtc: nowUtc)
+    }
+
+    private static func lifecycleKey(forPid pid: UInt16) -> String {
+        String(format: "rz:%04x", pid)
     }
 
     public func pollDevices() async -> [DeviceInfo] {
@@ -91,6 +109,7 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
     public func pollSync(now: Date = Date(), forceRefresh: Bool = false) -> [DeviceInfo] {
         var results: [DeviceInfo] = []
         let hidDevices = transport.enumerateDevices(vendorId: Self.razerVid)
+        policy.recordPassiveRead()
 
         // On macOS unnumbered Razer feature reports report MaxFeatureReportSize == 90 (91 if Report ID included).
         var endpointByPid: [UInt16: HidDeviceDescriptor] = [:]
@@ -105,6 +124,7 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
         cachedState = cachedState.filter { activePids.contains($0.key) }
         workingTxId = workingTxId.filter { activePids.contains($0.key) }
         lock.unlock()
+        policy.evictMissingLifecycles(activeLifecycleKeys: Set(activePids.map(Self.lifecycleKey(forPid:))))
 
         for pid in endpointByPid.keys.sorted() {
             guard let endpoint = endpointByPid[pid] else { continue }
@@ -119,13 +139,17 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
             let cachedTx = workingTxId[pid]
             lock.unlock()
 
+            let lifecycleKey = Self.lifecycleKey(forPid: pid)
+            let targetKey = "\(lifecycleKey):power"
             let wantRf = shouldPollRazerRf(cache: &cache, now: now, forceRefresh: forceRefresh)
             var online = cache.lastIsOnline
             var batteryPct: Int?
             var isCharging: Bool?
             var usedTx: UInt8?
 
-            if wantRf {
+            if !wantRf {
+                policy.recordCooldownSkip()
+            } else {
                 let res = queryRazerPower(
                     endpoint: endpoint,
                     preferredTx: spec?.preferredTxId ?? 0x1F,
@@ -151,6 +175,14 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
                 if online, let chg = isCharging {
                     cache.lastIsCharging = chg
                 }
+
+                policy.recordOutcome(
+                    lifecycleKey: lifecycleKey,
+                    targetKey: targetKey,
+                    nowUtc: now,
+                    outcome: res.outcome,
+                    isCharging: online && (isCharging ?? cache.lastIsCharging)
+                )
             }
 
             lock.lock()
@@ -213,9 +245,9 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
         cachedTx: UInt8?,
         isWired: Bool,
         lastBatteryPercent: Int?
-    ) -> (online: Bool, batteryPercent: Int?, isCharging: Bool?, workingTx: UInt8?) {
+    ) -> (online: Bool, batteryPercent: Int?, isCharging: Bool?, workingTx: UInt8?, outcome: TelemetryProbeOutcome) {
         guard let session = transport.openFeature(endpoint) else {
-            return (false, nil, nil, nil)
+            return (false, nil, nil, nil, .busyContention)
         }
         defer { session.close() }
 
@@ -224,8 +256,11 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
             if !candidates.contains(tx) { candidates.append(tx) }
         }
 
+        var sawContention = false
         for tx in candidates {
-            guard let batResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x80, dataSize: 0x02) else {
+            let batResult = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x80, dataSize: 0x02)
+            if batResult.contention { sawContention = true }
+            guard let batResp = batResult.response else {
                 continue
             }
 
@@ -235,12 +270,12 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
 
                 if !isWired && rawLevel == 0 {
                     sleepMs(min(100, retryDelayMs * 2))
-                    if let retryResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x80, dataSize: 0x02),
+                    if let retryResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x80, dataSize: 0x02).response,
                        retryResp[1] == 0x02 {
                         rawLevel = Self.extractRawBatteryLevel(retryResp)
                     }
                     if rawLevel == 0 {
-                        return (false, nil, nil, nil)
+                        return (false, nil, nil, nil, .asleepOrUnreachable)
                     }
                 }
 
@@ -248,11 +283,11 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
 
                 if let prev = lastBatteryPercent, pct + 15 < prev {
                     sleepMs(min(90, retryDelayMs * 2))
-                    if let confirmResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x80, dataSize: 0x02),
+                    if let confirmResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x80, dataSize: 0x02).response,
                        confirmResp[1] == 0x02 {
                         let confirmRaw = Self.extractRawBatteryLevel(confirmResp)
                         if !isWired && confirmRaw == 0 {
-                            return (false, nil, nil, nil)
+                            return (false, nil, nil, nil, .asleepOrUnreachable)
                         }
                         pct = min(max(Int((Double(confirmRaw) * 100.0 / 255.0).rounded()), 0), 100)
                     } else {
@@ -261,12 +296,12 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
                 }
 
                 var charging: Bool?
-                if let chgResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x84, dataSize: 0x02),
+                if let chgResp = sendRazerCommand(session: session, txId: tx, commandClass: 0x07, commandId: 0x84, dataSize: 0x02).response,
                    chgResp[1] == 0x02 {
                     charging = chgResp[10] == 0x01 || chgResp[9] == 0x01
                 }
 
-                return (true, pct, charging, tx)
+                return (true, pct, charging, tx, .success)
             }
 
             if status == 0x04 && tx == preferredTx {
@@ -274,7 +309,11 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
             }
         }
 
-        return (false, nil, nil, nil)
+        if sawContention {
+            return (false, nil, nil, nil, .busyContention)
+        }
+        policy.recordTimeout()
+        return (false, nil, nil, nil, .asleepOrUnreachable)
     }
 
     private func sendRazerCommand(
@@ -283,33 +322,39 @@ public final class RazerHidProvider: DeviceProvider, @unchecked Sendable {
         commandClass: UInt8,
         commandId: UInt8,
         dataSize: UInt8
-    ) -> [UInt8]? {
+    ) -> (response: [UInt8]?, contention: Bool) {
         let req = Self.buildRequest(txId: txId, commandClass: commandClass, commandId: commandId, dataSize: dataSize)
+        var sawContention = false
 
         for sendTry in 0..<3 {
             if sendTry > 0 { sleepMs(min(60, retryDelayMs)) }
-            guard session.setFeatureReport(req) else { return nil }
+            policy.recordActiveWrite(endpointTag: "feature_90b")
+            guard session.setFeatureReport(req) else { return (nil, true) }
 
             var mismatched = false
             for attempt in 0..<4 {
                 sleepMs(attempt == 0 ? retryDelayMs : Int(Double(retryDelayMs) * 1.45))
                 guard let resp = session.getFeatureReport(reportId: 0x00, length: 91), resp.count >= 91 else {
-                    return nil
+                    return (nil, sawContention)
                 }
 
                 // 0x01 = Busy -> wait and retry
-                if resp[1] == 0x01 { continue }
+                if resp[1] == 0x01 {
+                    sawContention = true
+                    continue
+                }
 
                 if !Self.isValidResponse(resp, expectedTxId: txId, commandClass: commandClass, commandId: commandId) {
+                    sawContention = true
                     mismatched = true
                     break
                 }
-                return resp
+                return (resp, false)
             }
 
-            if !mismatched { return nil }
+            if !mismatched { return (nil, sawContention) }
         }
-        return nil
+        return (nil, sawContention)
     }
 
     private func sleepMs(_ ms: Int) {

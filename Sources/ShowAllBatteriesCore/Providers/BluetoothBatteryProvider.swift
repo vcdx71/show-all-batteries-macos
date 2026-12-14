@@ -10,8 +10,9 @@ import IOKit
 ///  - Enriches VID/PID & exact 1%-step AirPods L/R/Case levels from throttled `system_profiler SPBluetoothDataType -json`
 ///  - Passively scans Apple Continuity Proximity Pairing BLE beacons (`0x004C` / `0x07 0x19`) via CoreBluetooth
 ///    (only started when running in an app bundle with `NSBluetoothAlwaysUsageDescription` to avoid TCC aborts)
-public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecked Sendable {
+public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareTelemetryProvider, @unchecked Sendable {
     public static let appleCompanyId: UInt16 = 0x004C
+    public static let passiveBeaconNotifyCooldown: TimeInterval = 2.0
     public static var batteryServiceUUID: CBUUID { CBUUID(string: "180F") }
     public static var batteryLevelCharUUID: CBUUID { CBUUID(string: "2A19") }
     public static var batteryHealthStatusCharUUID: CBUUID { CBUUID(string: "2BEA") }
@@ -104,6 +105,7 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecke
     private let enableBleScanner: Bool
     private let identityStore: DeviceIdentityStore
     private let iconResolver: DeviceIconResolver
+    private let policy = DeviceTelemetryPolicy(providerName: "BluetoothBatteryProvider")
     private var centralManager: CBCentralManager?
     private var centralQueue: DispatchQueue?
     private var watcherInitialized = false
@@ -114,6 +116,24 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecke
     private var cachedProfilerEntries: [ProfilerBluetoothEntry] = []
     private var lastProfilerFetchUtc: Date = .distantPast
     private var profilerRefreshInFlight = false
+    private var lastPassiveNotifyUtc: Date = .distantPast
+    private var passiveBeaconStateChangedHandler: (@Sendable () -> Void)?
+
+    /// Fired when a passive Apple Continuity BLE advertisement reports a brand-new audio model
+    /// or a real charging/battery state transition (rate-limited by `passiveBeaconNotifyCooldown`;
+    /// never fires on unchanged steady-state frames).
+    public var onPassiveBeaconStateChanged: (@Sendable () -> Void)? {
+        get { lock.withLock { passiveBeaconStateChangedHandler } }
+        set { lock.withLock { passiveBeaconStateChangedHandler = newValue } }
+    }
+
+    public func getIoTelemetrySnapshot() -> ProviderIoSnapshot {
+        policy.getSnapshot()
+    }
+
+    public func notifyWakeOrHotPlug(nowUtc: Date) {
+        policy.resetBackoffs(nowUtc: nowUtc)
+    }
 
     public init(
         enableBleScanner: Bool = true,
@@ -258,6 +278,7 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecke
         let now = Date()
         let ioregEntries = Self.readIORegistryBatteryEntries()
         let profilerEntries = readSystemProfilerEntriesThrottled(now: now)
+        policy.recordPassiveRead()
         let pairedIOBluetooth = Self.readIOBluetoothPairedSummary()
 
         // Index IORegistry entries by normalized MAC and lowercased product name
@@ -849,12 +870,41 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecke
         let parsed = Self.parseAppleAudioPayloadFull(data: data, modelId: modelId)
         let rawHex = data.prefix(27).map { String(format: "%02X", $0) }.joined(separator: "-")
 
+        if recordAppleBeaconFrame(modelId: modelId, parsed: parsed, rssi: rssi, rawHex: rawHex, nowUtc: nowUtc) {
+            let handler = lock.withLock { passiveBeaconStateChangedHandler }
+            handler?()
+        }
+    }
+
+    /// Records a parsed Apple Continuity BLE beacon frame and returns `true` only when a
+    /// brand-new model or real battery/charging state transition occurred outside the 2 s cooldown.
+    @discardableResult
+    public func recordAppleBeaconFrame(
+        modelId: UInt16,
+        parsed: ParsedAppleAudioPayload,
+        rssi: Int,
+        rawHex: String,
+        nowUtc: Date = Date()
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+
+        var stateChanged = false
 
         if var existing = airPodsBeacons[modelId] {
             let stale = nowUtc.timeIntervalSince(existing.lastSeenUtc) > 20
             if stale || rssi >= existing.rssi - 8 {
+                if (parsed.batteryPercent != nil && existing.batteryPercent != parsed.batteryPercent)
+                    || existing.isCharging != parsed.isCharging
+                    || (parsed.leftBatteryPercent != nil && existing.leftBatteryPercent != parsed.leftBatteryPercent)
+                    || existing.isLeftCharging != parsed.isLeftCharging
+                    || (parsed.rightBatteryPercent != nil && existing.rightBatteryPercent != parsed.rightBatteryPercent)
+                    || existing.isRightCharging != parsed.isRightCharging
+                    || (parsed.caseBatteryPercent != nil && existing.caseBatteryPercent != parsed.caseBatteryPercent)
+                    || existing.isCaseCharging != parsed.isCaseCharging {
+                    stateChanged = true
+                }
+
                 if let bp = parsed.batteryPercent { existing.batteryPercent = bp }
                 if let cc = parsed.colorCode { existing.colorCode = cc }
                 existing.isCharging = parsed.isCharging
@@ -870,6 +920,7 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecke
                 airPodsBeacons[modelId] = existing
             }
         } else {
+            stateChanged = true
             airPodsBeacons[modelId] = AirPodsBeaconState(
                 modelId: modelId,
                 colorCode: parsed.colorCode,
@@ -886,6 +937,16 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, @unchecke
                 lastSeenUtc: nowUtc
             )
         }
+
+        guard stateChanged else { return false }
+
+        if lastPassiveNotifyUtc != .distantPast
+            && nowUtc.timeIntervalSince(lastPassiveNotifyUtc) < Self.passiveBeaconNotifyCooldown {
+            return false
+        }
+
+        lastPassiveNotifyUtc = nowUtc
+        return true
     }
 
     public static func parseAppleAudioPayloadFull(data: [UInt8], modelId: UInt16) -> ParsedAppleAudioPayload {
