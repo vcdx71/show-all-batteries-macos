@@ -49,6 +49,7 @@ final class AppStore {
     var isPopoverOpen = false
     var isMonitoringPaused = false
     var detailCompanionSources: [CompanionAppAlertSource] = []
+    private var lastLoadedCompanionDeviceKey: String?
     var activeCompanionBanner: CompanionBannerModel?
     var inputMonitoringStatus: HidAccessStatus = IOKitHidTransport.inputMonitoringAccessStatus()
     var bluetoothAuthStatus: String = BluetoothBatteryProvider.bluetoothAuthorizationDescription
@@ -310,6 +311,11 @@ final class AppStore {
             isPreviewMode = false
         }
         let key = DeviceKeyNormalizer.canonicalDeviceKey(for: device)
+        if case .deviceDetail(let currentKey, _) = route,
+           currentKey.caseInsensitiveCompare(key) == .orderedSame,
+           !scrollToCompanionAlerts {
+            return
+        }
         selectedHistoryRange = .hours24
         withAnimation(.easeOut(duration: 0.24)) {
             route = .deviceDetail(canonicalKey: key, scrollToCompanionAlerts: scrollToCompanionAlerts)
@@ -333,9 +339,15 @@ final class AppStore {
             route = .dashboard
         }
         detailCompanionSources = []
+        lastLoadedCompanionDeviceKey = nil
     }
 
-    func reloadDetailCompanionSources(for device: DeviceInfo) {
+    func reloadDetailCompanionSources(for device: DeviceInfo, ifUnloadedOnly: Bool = false) {
+        let key = DeviceKeyNormalizer.canonicalDeviceKey(for: device).lowercased()
+        if ifUnloadedOnly, lastLoadedCompanionDeviceKey == key {
+            return
+        }
+        lastLoadedCompanionDeviceKey = key
         detailCompanionSources = companionService.detectForDevice(device)
     }
 
@@ -430,6 +442,7 @@ final class AppStore {
         if !show, case .deviceDetail = route, selectedDetailDevice == nil {
             route = .dashboard
             detailCompanionSources = []
+            lastLoadedCompanionDeviceKey = nil
         }
     }
 
@@ -543,6 +556,7 @@ final class AppStore {
         if !isPreviewMode, case .deviceDetail = route, selectedDetailDevice == nil {
             route = .dashboard
             detailCompanionSources = []
+            lastLoadedCompanionDeviceKey = nil
         }
 
         updateCompanionBanner()

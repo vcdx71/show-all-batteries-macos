@@ -61,7 +61,7 @@ struct MainWindowView: View {
 
             HStack(spacing: 8) {
                 if let url = AppResources.appIconURL(),
-                   let img = DeviceArtworkCache.shared.loadImage(from: url) {
+                   let img = DeviceArtworkCache.shared.loadImage(from: url, maxPixelSize: 48) {
                     Image(nsImage: img)
                         .resizable()
                         .interpolation(.high)

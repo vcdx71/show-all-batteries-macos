@@ -64,7 +64,7 @@ enum ShowAllBatteriesMain {
 
         if options.showHelp {
             print("""
-            Show All Batteries for macOS (v2.0.0)
+            Show All Batteries for macOS (v2.0.2)
 
             Options:
               --startup, --minimized      Launch silently into the menu bar

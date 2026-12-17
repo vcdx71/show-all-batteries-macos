@@ -72,6 +72,7 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
         var caseBatteryPercent: Int?
         var isCaseCharging: Bool
         var rssi: Int
+        var rawFrame: [UInt8]?
         var rawHex: String
         var lastSeenUtc: Date
     }
@@ -110,11 +111,13 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
     private var centralQueue: DispatchQueue?
     private var watcherInitialized = false
     private var scanningPaused = false
+    private var systemSuspended = false
     private var stopped = false
     private var airPodsBeacons: [UInt16: AirPodsBeaconState] = [:]
     private var lastKnownBattery: [String: Int] = [:]
     private var cachedProfilerEntries: [ProfilerBluetoothEntry] = []
     private var lastProfilerFetchUtc: Date = .distantPast
+    private var lastConnectedPairedMacs: Set<String> = []
     private var profilerRefreshInFlight = false
     private var lastPassiveNotifyUtc: Date = .distantPast
     private var passiveBeaconStateChangedHandler: (@Sendable () -> Void)?
@@ -133,6 +136,29 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
 
     public func notifyWakeOrHotPlug(nowUtc: Date) {
         policy.resetBackoffs(nowUtc: nowUtc)
+    }
+
+    public func notifySystemSuspend() {
+        let queue: DispatchQueue? = lock.withLock {
+            systemSuspended = true
+            return stopped ? nil : centralQueue
+        }
+        guard let queue else { return }
+        queue.async { [weak self] in
+            self?.syncCentralScanStateOnQueue()
+        }
+    }
+
+    public func notifySystemResume(nowUtc: Date) {
+        policy.resetBackoffs(nowUtc: nowUtc)
+        let queue: DispatchQueue? = lock.withLock {
+            systemSuspended = false
+            return stopped ? nil : centralQueue
+        }
+        guard let queue else { return }
+        queue.async { [weak self] in
+            self?.syncCentralScanStateOnQueue()
+        }
     }
 
     public init(
@@ -198,19 +224,24 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
         }
         guard let queue else { return }
         queue.async { [weak self] in
-            guard let self else { return }
-            let (mgr, shouldPause, isStopped): (CBCentralManager?, Bool, Bool) = self.lock.withLock {
-                (self.centralManager, self.scanningPaused, self.stopped)
-            }
-            guard !isStopped, let mgr else { return }
-            if shouldPause {
+            self?.syncCentralScanStateOnQueue()
+        }
+    }
+
+    private func syncCentralScanStateOnQueue() {
+        let (mgr, shouldPause, isStopped): (CBCentralManager?, Bool, Bool) = lock.withLock {
+            (centralManager, scanningPaused || systemSuspended, stopped)
+        }
+        guard !isStopped, let mgr else { return }
+        if shouldPause {
+            if mgr.isScanning {
                 mgr.stopScan()
-            } else if mgr.state == .poweredOn {
-                mgr.scanForPeripherals(
-                    withServices: nil,
-                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
-                )
             }
+        } else if mgr.state == .poweredOn && !mgr.isScanning {
+            mgr.scanForPeripherals(
+                withServices: nil,
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+            )
         }
     }
 
@@ -246,8 +277,15 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
                 subStr = ""
             }
             let bat = b.batteryPercent.map(String.init) ?? "--"
+            let hex: String = if !b.rawHex.isEmpty {
+                b.rawHex
+            } else if let rf = b.rawFrame, !rf.isEmpty {
+                rf.prefix(27).map { String(format: "%02X", $0) }.joined(separator: "-")
+            } else {
+                ""
+            }
             return String(format: "Model=0x%04X Color=%@ Bat=%@%%%@ Chg=%@ RSSI=%d Raw=%@",
-                          b.modelId, colorStr, bat, subStr, b.isCharging ? "true" : "false", b.rssi, b.rawHex)
+                          b.modelId, colorStr, bat, subStr, b.isCharging ? "true" : "false", b.rssi, hex)
         }
     }
 
@@ -277,9 +315,10 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
     private func pollSync() -> [DeviceInfo] {
         let now = Date()
         let ioregEntries = Self.readIORegistryBatteryEntries()
-        let profilerEntries = readSystemProfilerEntriesThrottled(now: now)
-        policy.recordPassiveRead()
         let pairedIOBluetooth = Self.readIOBluetoothPairedSummary()
+        let currentConnectedMacs = Set(pairedIOBluetooth.compactMap { $0.value.isConnected ? $0.key : nil })
+        let profilerEntries = readSystemProfilerEntriesThrottled(now: now, connectedPairedMacs: currentConnectedMacs)
+        policy.recordPassiveRead()
 
         // Index IORegistry entries by normalized MAC and lowercased product name
         var ioregByMac: [String: IORegBatteryEntry] = [:]
@@ -693,13 +732,15 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
         return map
     }
 
-    private func readSystemProfilerEntriesThrottled(now: Date) -> [ProfilerBluetoothEntry] {
+    private func readSystemProfilerEntriesThrottled(now: Date, connectedPairedMacs: Set<String>) -> [ProfilerBluetoothEntry] {
         lock.lock()
         let age = now.timeIntervalSince(lastProfilerFetchUtc)
         let current = cachedProfilerEntries
         let firstLoad = lastProfilerFetchUtc == .distantPast
         let inFlight = profilerRefreshInFlight
-        if age < 120 && !firstLoad {
+        let connectionSetChanged = !firstLoad && connectedPairedMacs != lastConnectedPairedMacs && age >= 5
+        lastConnectedPairedMacs = connectedPairedMacs
+        if age < 120 && !firstLoad && !connectionSetChanged {
             lock.unlock()
             return current
         }
@@ -829,13 +870,48 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
 
     /// Ingests raw CoreBluetooth `CBAdvertisementDataManufacturerDataKey` bytes (which begin with
     /// the 2-byte little-endian Company ID `[0x4C, 0x00]`, followed by the 27-byte Continuity payload).
+    /// Inspects the buffer in place with zero heap allocation so ambient non-headphone BLE frames
+    /// (`0x0F`, `0x09`, `0x10`, `0x12`, etc.) return immediately without copying bytes.
     public func ingestManufacturerData(_ mfgData: Data, rssi: Int, nowUtc: Date = Date()) {
-        let bytes = [UInt8](mfgData)
-        guard bytes.count >= 29 else { return }
-        let companyId = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
-        guard companyId == Self.appleCompanyId else { return }
-        let payload = Array(bytes.dropFirst(2))
-        ingestAppleContinuityPayload(payload, rssi: rssi, nowUtc: nowUtc)
+        guard mfgData.count >= 29 else { return }
+        let extracted: (modelId: UInt16, parsed: ParsedAppleAudioPayload, frame: [UInt8])? = mfgData.withUnsafeBytes { rawBuf in
+            guard rawBuf.count >= 29,
+                  rawBuf[0] == 0x4C,
+                  rawBuf[1] == 0x00 else {
+                return nil
+            }
+            var pos = 2
+            while pos + 2 <= rawBuf.count {
+                let msgType = rawBuf[pos]
+                let msgLen = Int(rawBuf[pos + 1])
+                let frameLen = 2 + msgLen
+                if msgLen == 0 || pos + frameLen > rawBuf.count {
+                    break
+                }
+                if msgType == 0x07 && msgLen == 0x19 {
+                    let modelId = (UInt16(rawBuf[pos + 3]) << 8) | UInt16(rawBuf[pos + 4])
+                    guard HardwareIdentityCatalog.isAppleAudioBleModel(modelId) else { return nil }
+                    let frame = Array(rawBuf[pos..<(pos + 27)])
+                    let parsed = Self.parseAppleAudioPayloadFull(data: frame, modelId: modelId)
+                    return (modelId, parsed, frame)
+                }
+                pos += frameLen
+            }
+            return nil
+        }
+
+        guard let extracted else { return }
+        if recordAppleBeaconFrame(
+            modelId: extracted.modelId,
+            parsed: extracted.parsed,
+            rssi: rssi,
+            rawHex: nil,
+            nowUtc: nowUtc,
+            rawFrame: extracted.frame
+        ) {
+            let handler = lock.withLock { passiveBeaconStateChangedHandler }
+            handler?()
+        }
     }
 
     /// Walks Apple Continuity TLV sub-messages (`[type][length][value...]`) so concatenated
@@ -868,9 +944,9 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
         guard HardwareIdentityCatalog.isAppleAudioBleModel(modelId) else { return }
 
         let parsed = Self.parseAppleAudioPayloadFull(data: data, modelId: modelId)
-        let rawHex = data.prefix(27).map { String(format: "%02X", $0) }.joined(separator: "-")
 
-        if recordAppleBeaconFrame(modelId: modelId, parsed: parsed, rssi: rssi, rawHex: rawHex, nowUtc: nowUtc) {
+        // Defer hex-string formatting until `--diag` requests `getObservedAppleBeacons()` (zero steady-state churn).
+        if recordAppleBeaconFrame(modelId: modelId, parsed: parsed, rssi: rssi, rawHex: nil, nowUtc: nowUtc, rawFrame: data) {
             let handler = lock.withLock { passiveBeaconStateChangedHandler }
             handler?()
         }
@@ -883,8 +959,9 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
         modelId: UInt16,
         parsed: ParsedAppleAudioPayload,
         rssi: Int,
-        rawHex: String,
-        nowUtc: Date = Date()
+        rawHex: String?,
+        nowUtc: Date = Date(),
+        rawFrame: [UInt8]? = nil
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -915,7 +992,15 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
                 if let cp = parsed.caseBatteryPercent { existing.caseBatteryPercent = cp }
                 existing.isCaseCharging = parsed.isCaseCharging
                 existing.rssi = rssi
-                existing.rawHex = rawHex
+                if let rawFrame {
+                    existing.rawFrame = rawFrame
+                    if stateChanged {
+                        existing.rawHex = ""
+                    }
+                }
+                if let rawHex, !rawHex.isEmpty {
+                    existing.rawHex = rawHex
+                }
                 existing.lastSeenUtc = nowUtc
                 airPodsBeacons[modelId] = existing
             }
@@ -933,7 +1018,8 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
                 caseBatteryPercent: parsed.caseBatteryPercent,
                 isCaseCharging: parsed.isCaseCharging,
                 rssi: rssi,
-                rawHex: rawHex,
+                rawFrame: rawFrame,
+                rawHex: rawHex ?? "",
                 lastSeenUtc: nowUtc
             )
         }
@@ -1112,8 +1198,8 @@ public final class BluetoothBatteryProvider: NSObject, DeviceProvider, HardwareT
 
 extension BluetoothBatteryProvider: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        let shouldScan = lock.withLock { !stopped && !scanningPaused }
-        guard shouldScan, central.state == .poweredOn else { return }
+        let shouldScan = lock.withLock { !stopped && !scanningPaused && !systemSuspended }
+        guard shouldScan, central.state == .poweredOn, !central.isScanning else { return }
         central.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
@@ -1126,11 +1212,12 @@ extension BluetoothBatteryProvider: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        guard let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data else {
-            return
-        }
         let rssiVal = RSSI.intValue
         guard rssiVal < 127 else { return }
+        guard let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+              mfg.count >= 29 else {
+            return
+        }
         ingestManufacturerData(mfg, rssi: rssiVal)
     }
 }

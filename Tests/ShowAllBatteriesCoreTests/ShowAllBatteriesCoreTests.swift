@@ -1,5 +1,6 @@
+import AppKit
 import Foundation
-import ShowAllBatteriesCore
+@testable import ShowAllBatteriesCore
 import Testing
 
 // MARK: - Core Helpers & Mocks
@@ -267,6 +268,9 @@ struct ShowAllBatteriesCoreTests {
                 )
             }
         }
+
+        // Warm up one-time lazy Logi Options+ catalog load before timing the 50 ms steady-state poll budget
+        _ = DeviceIconResolver.resolveIconKey(name: "MX Master 4", brand: "Logitech", category: .mouse)
 
         let base = Date(timeIntervalSince1970: 1_760_000_000)
         for (total, chg) in [(10, 3), (15, 5)] {
@@ -977,6 +981,9 @@ struct ShowAllBatteriesCoreTests {
         var sessionOpens = 0
         var rfBatteryQueries = 0
         var pairingQueries = 0
+        var linkCheckQueries = 0
+        var namePairingQueries = 0
+        var emptySlotPairingQueries = 0
         var currentPct: UInt8 = 80
         var currentStatus: UInt8 = 0x00 // discharging
 
@@ -987,6 +994,7 @@ struct ShowAllBatteriesCoreTests {
                 if req[0] == 0x10 && req[1] == 0xFF && req[2] == 0x83 && req[3] == 0xB5 {
                     pairingQueries += 1
                     if req[4] == 0x51 {
+                        linkCheckQueries += 1
                         var r = [UInt8](repeating: 0, count: 20)
                         r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x51
                         r[5] = 0x02; r[6] = 0x42; r[7] = 0xB0
@@ -994,6 +1002,7 @@ struct ShowAllBatteriesCoreTests {
                         return [r]
                     }
                     if req[4] == 0x61 && req[5] == 0x01 {
+                        namePairingQueries += 1
                         var r = [UInt8](repeating: 0, count: 20)
                         let n = Array("MX Master 4".utf8)
                         r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x61
@@ -1001,6 +1010,7 @@ struct ShowAllBatteriesCoreTests {
                         for (i, b) in n.enumerated() { r[7 + i] = b }
                         return [r]
                     }
+                    emptySlotPairingQueries += 1
                     return [[0x10, 0xFF, 0x8F, 0x83, 0xB5, 0x08, 0x00]]
                 }
                 if req[0] == 0x11 && req[1] == 0x01 {
@@ -1047,6 +1057,7 @@ struct ShowAllBatteriesCoreTests {
 
         // Within 300s throttle window -> 0 session opens, 0 USB pairing checks, 0 RF queries!
         sessionOpens = 0; rfBatteryQueries = 0; pairingQueries = 0
+        linkCheckQueries = 0; namePairingQueries = 0; emptySlotPairingQueries = 0
         let t60 = provider.pollSync(now: t0.addingTimeInterval(60))
         #expect(t60.first?.batteryPercent == 80)
         #expect(sessionOpens == 0 && rfBatteryQueries == 0 && pairingQueries == 0)
@@ -1058,11 +1069,13 @@ struct ShowAllBatteriesCoreTests {
         #expect(t350Idle.first?.batteryPercent == 80)
         #expect(sessionOpens == 0 && rfBatteryQueries == 0 && pairingQueries == 0)
 
-        // User moves mouse (idle=1s) -> 1 fast-path RF read, 0 empty-slot 0xB5 checks (still < 600s)
+        // User moves mouse (idle=1s) -> 1 zero-RF 0x51 link check + 1 fast-path RF read,
+        // 0 name re-reads (serial unchanged), and 0 empty-slot 0xB5 checks (still < 600s)
         idleBox.set(1)
         let t355Active = provider.pollSync(now: t0.addingTimeInterval(355))
         #expect(t355Active.first?.batteryPercent == 75)
-        #expect(sessionOpens == 1 && rfBatteryQueries == 1 && pairingQueries == 0)
+        #expect(sessionOpens == 1 && rfBatteryQueries == 1)
+        #expect(linkCheckQueries == 1 && namePairingQueries == 0 && emptySlotPairingQueries == 0)
 
         // Manual forceRefresh bypasses both throttle and idle guard immediately
         idleBox.set(500)
@@ -1313,7 +1326,8 @@ struct ShowAllBatteriesCoreTests {
                         }
                         var r = [UInt8](repeating: 0, count: 20)
                         r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x51
-                        r[5] = 0x02; r[6] = 0x42; r[7] = 0xB0
+                        r[5] = mousePoweredOn ? 0x02 : 0x42
+                        r[6] = 0x42; r[7] = 0xB0
                         r[8] = 0x11; r[9] = 0x22; r[10] = 0x33; r[11] = 0x44
                         return [r]
                     }
@@ -1952,5 +1966,407 @@ struct ShowAllBatteriesCoreTests {
         #expect(snap.passiveReads == 1)
         #expect(snap.negativeCacheSkips >= 1)
         #expect(snap.writesByEndpoint["rawhid_0xa4"] == nil)
+    }
+
+    @Test("Logi Bolt 0xB5 link-presence gate, dual-slot + BT dedup, 1-poll wake recovery & contention resilience")
+    func logitechBoltWakeRecoveryDedupAndContentionResilience() async {
+        // Verify parseBoltPairingInfoResponse bit 6 (LINK_NOT_ESTABLISHED) and isHidppPingAlive semantics
+        var onlineFrame = [UInt8](repeating: 0, count: 20)
+        onlineFrame[5] = 0x02; onlineFrame[6] = 0x42; onlineFrame[7] = 0xB0
+        onlineFrame[8] = 0x11; onlineFrame[9] = 0x22; onlineFrame[10] = 0x33; onlineFrame[11] = 0x44
+        let parsedOnline = LogitechHidppProvider.parseBoltPairingInfoResponse(onlineFrame)
+        #expect(parsedOnline?.isLinkOnline == true && parsedOnline?.wpid == 0xB042 && parsedOnline?.signature == "B042:11223344")
+
+        var offlineFrame = onlineFrame
+        offlineFrame[5] = 0x42
+        let parsedOffline = LogitechHidppProvider.parseBoltPairingInfoResponse(offlineFrame)
+        #expect(parsedOffline?.isLinkOnline == false && parsedOffline?.signature == "B042:11223344")
+
+        // 20-byte HID++ 2.0 peripheral error (0x11 <slot> 0xFF) proves device is awake; 7-byte 0x8F is receiver unreachable
+        #expect(LogitechHidppProvider.isHidppPingAlive([0x11, 0x01, 0xFF, 0x00, 0x1A, 0x08], devIdx: 0x01))
+        #expect(!LogitechHidppProvider.isHidppPingAlive([0x10, 0x01, 0x8F, 0x00, 0x1A, 0x04, 0x00], devIdx: 0x01))
+        #expect(!LogitechHidppProvider.isHidppPingAlive(nil, devIdx: 0x01))
+
+        final class SimState: @unchecked Sendable {
+            private let lock = NSLock()
+            var now = Date(timeIntervalSince1970: 1_765_890_000)
+            var slot1LinkOnline = true
+            var slot1RfReachable = true
+            var slot1Battery: UInt8 = 65
+            var slot1NameQueries = 0
+            var slot2NameQueries = 0
+            var slot1RfProbes = 0
+            var otherSlotRfProbes = 0
+            var failSlot1NameOnce = true
+
+            func withState<T>(_ body: (SimState) -> T) -> T {
+                lock.withLock { body(self) }
+            }
+        }
+        let state = SimState()
+
+        let transport = MockHidTransport()
+        transport.descriptors = [
+            HidDeviceDescriptor(
+                devicePath: "iokit://bolt_gate22",
+                vendorId: 0x046D,
+                productId: 0xC548,
+                usagePage: 0xFF00,
+                usage: 0x0002,
+                usagePairs: [
+                    HidUsagePair(usagePage: 0xFF00, usage: 0x0001),
+                    HidUsagePair(usagePage: 0xFF00, usage: 0x0002)
+                ],
+                inputReportByteLength: 20,
+                outputReportByteLength: 20,
+                product: "USB Receiver"
+            )
+        ]
+
+        transport.sessionFactory = { d in
+            let s = MockHidSession(descriptor: d)
+            s.outputHandler = { req in
+                if req[0] == 0x10 && req[1] == 0xFF && req[2] == 0x83 && req[3] == 0xB5 {
+                    let sub = req[4]
+                    if sub == 0x51 {
+                        var r = [UInt8](repeating: 0, count: 20)
+                        let online = state.withState { $0.slot1LinkOnline }
+                        r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x51
+                        r[5] = online ? 0x02 : 0x42
+                        r[6] = 0x42; r[7] = 0xB0
+                        r[8] = 0x11; r[9] = 0x22; r[10] = 0x33; r[11] = 0x44
+                        return [r]
+                    }
+                    if sub == 0x61 && req[5] == 0x01 {
+                        let shouldFail = state.withState { st -> Bool in
+                            st.slot1NameQueries += 1
+                            if st.failSlot1NameOnce {
+                                st.failSlot1NameOnce = false
+                                return true
+                            }
+                            return false
+                        }
+                        if shouldFail { return [] }
+                        var r = [UInt8](repeating: 0, count: 20)
+                        let n = Array("MX Master 4".utf8)
+                        r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x61
+                        r[5] = 0x01; r[6] = UInt8(n.count)
+                        for (i, b) in n.enumerated() { r[7 + i] = b }
+                        return [r]
+                    }
+                    if sub == 0x52 {
+                        // Stale duplicate pairing of the exact same serial, link DOWN (0x42)
+                        var r = [UInt8](repeating: 0, count: 20)
+                        r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x52
+                        r[5] = 0x42
+                        r[6] = 0x42; r[7] = 0xB0
+                        r[8] = 0x11; r[9] = 0x22; r[10] = 0x33; r[11] = 0x44
+                        return [r]
+                    }
+                    if sub == 0x62 && req[5] == 0x01 {
+                        state.withState { $0.slot2NameQueries += 1 }
+                        var r = [UInt8](repeating: 0, count: 20)
+                        let n = Array("MX Master 4".utf8)
+                        r[0] = 0x11; r[1] = 0xFF; r[2] = 0x83; r[3] = 0xB5; r[4] = 0x62
+                        r[5] = 0x01; r[6] = UInt8(n.count)
+                        for (i, b) in n.enumerated() { r[7 + i] = b }
+                        return [r]
+                    }
+                    return [[0x10, 0xFF, 0x8F, 0x83, 0xB5, 0x08, 0x00]]
+                }
+                if req[0] == 0x11 {
+                    let slot = req[1]
+                    if slot != 0x01 {
+                        state.withState { $0.otherSlotRfProbes += 1 }
+                        return []
+                    }
+                    let isPing = req[2] == 0x00 && (req[3] & 0xF0) == 0x10
+                    let isBattery = req[2] == 0x09 && (req[3] & 0xF0) == 0x10
+                    let (reachable, pct) = state.withState { st -> (Bool, UInt8) in
+                        if isBattery || (isPing && !st.slot1RfReachable) {
+                            st.slot1RfProbes += 1
+                        }
+                        return (st.slot1RfReachable, st.slot1Battery)
+                    }
+                    if !reachable { return [] }
+                    var r = [UInt8](repeating: 0, count: 20)
+                    r[0] = 0x11; r[1] = 0x01; r[2] = req[2]; r[3] = req[3]
+                    if isPing { r[4] = 0x04; r[5] = 0x05; r[6] = 0x5A; return [r] }
+                    if req[2] == 0x00 && (req[3] & 0xF0) == 0x00 {
+                        let feat = (UInt16(req[4]) << 8) | UInt16(req[5])
+                        r[4] = (feat == 0x0003) ? 0x03 : (feat == 0x1004 ? 0x09 : 0x00)
+                        return [r]
+                    }
+                    if req[2] == 0x03 { r[11] = 0xB0; r[12] = 0x42; r[17] = 0x02; return [r] }
+                    if isBattery { r[4] = pct; r[5] = 0x04; r[6] = 0x00; return [r] }
+                }
+                return []
+            }
+            return s
+        }
+
+        let btFallback = SimulatedDeviceProvider()
+        btFallback.set([
+            DeviceInfo(
+                id: "ble:mx_master_4_bt",
+                name: "MX Master 4",
+                brand: "Logitech",
+                category: .mouse,
+                state: .inactive,
+                batteryPercent: nil,
+                connectionType: .bluetooth,
+                connectionLabel: "Bluetooth",
+                iconKey: "mx_master_4",
+                sortPriority: 55
+            )
+        ])
+
+        let logi = LogitechHidppProvider(
+            transport: transport,
+            identityStore: DeviceIdentityStore(persistToDisk: false),
+            idleSecondsProvider: { _ in 0 },
+            nowProvider: { state.withState { $0.now } }
+        )
+        let monitor = DeviceMonitorService(
+            providers: [logi, btFallback],
+            activeToInactiveGracePeriod: 180,
+            hideInactiveDevices: true,
+            historyService: BatteryHistoryService(persistToDisk: false)
+        )
+        defer { monitor.stop() }
+
+        // Phase 1: 6 x 5s active polls -> Slot 1 resolves "MX Master 4" via PID 0xB042 catalog fallback
+        // despite transient 0x61 failure, deduplicates offline Slot 2 + inactive BT, and sends 0 RF to slots 2..6.
+        for _ in 0..<6 {
+            let now = state.withState { $0.now }
+            let devs = await monitor.refreshNow(nowUtc: now)
+            #expect(devs.count == 1)
+            #expect(devs[0].name == "MX Master 4")
+            #expect(devs[0].state == .connected)
+            #expect(devs[0].connectionType == .logiBolt)
+            #expect(devs[0].batteryPercent == 65)
+            state.withState { $0.now = $0.now.addingTimeInterval(5) }
+        }
+        #expect(state.withState { $0.slot1RfProbes == 1 })
+        #expect(state.withState { $0.otherSlotRfProbes == 0 })
+        #expect(state.withState { $0.slot2NameQueries == 1 })
+
+        // Phase 2: Mouse sleeps for 12 min (Slot 1 flips 0xB5 link bit to 0x42) -> 0 RF pings, settles hidden!
+        state.withState {
+            $0.slot1RfProbes = 0
+            $0.otherSlotRfProbes = 0
+            $0.slot1LinkOnline = false
+            $0.slot1RfReachable = false
+        }
+        for _ in 0..<24 {
+            let now = state.withState { st -> Date in
+                st.now = st.now.addingTimeInterval(30)
+                return st.now
+            }
+            _ = await monitor.refreshNow(nowUtc: now)
+        }
+        #expect(state.withState { $0.slot1RfProbes == 0 && $0.otherSlotRfProbes == 0 })
+        #expect(monitor.devices.isEmpty)
+        // Name 0x60+slot was never re-read once serial was resolved
+        #expect(state.withState { $0.slot1NameQueries == 1 && $0.slot2NameQueries == 1 })
+
+        // Phase 3: Mouse wakes -> Slot 1 flips 0xB5 link bit to 0x02 (no hotplug/resume!) -> 1-poll recovery!
+        let wakeNow = state.withState { st -> Date in
+            st.slot1LinkOnline = true
+            st.slot1RfReachable = true
+            st.slot1Battery = 64
+            st.slot1RfProbes = 0
+            st.now = st.now.addingTimeInterval(30)
+            return st.now
+        }
+        let woke = await monitor.refreshNow(nowUtc: wakeNow)
+        #expect(woke.count == 1 && woke[0].state == .connected && woke[0].batteryPercent == 64)
+
+        // Phase 4: Advance past 300s discharging interval, fail all RF probes for 10 min while 0xB5 link stays online
+        state.withState {
+            $0.now = $0.now.addingTimeInterval(305)
+            $0.slot1RfReachable = false
+            $0.slot1RfProbes = 0
+        }
+        for _ in 0..<20 {
+            let now = state.withState { $0.now }
+            let devs = await monitor.refreshNow(nowUtc: now)
+            #expect(devs.count == 1 && devs[0].state == .connected && devs[0].batteryPercent == 64)
+            state.withState { $0.now = $0.now.addingTimeInterval(30) }
+        }
+        let snap = logi.getIoTelemetrySnapshot()
+        #expect(snap.contentionYields > 0 && snap.contentionYields <= 13)
+        #expect(snap.sleepBackoffs == 0)
+
+        // Contention clears -> next poll refreshes battery to 63%
+        let recoveredNow = state.withState { st -> Date in
+            st.now = st.now.addingTimeInterval(65)
+            st.slot1RfReachable = true
+            st.slot1Battery = 63
+            return st.now
+        }
+        let recovered = await monitor.refreshNow(nowUtc: recoveredNow)
+        #expect(recovered.count == 1 && recovered[0].batteryPercent == 63)
+    }
+
+    @Test("CanonicalDeviceKey normalizes MX Master 3S and MX Anywhere 3S")
+    func canonicalDeviceKeyLogitech3S() {
+        #expect(DeviceKeyNormalizer.canonicalDeviceKey(for: DeviceInfo(id: "ble:1", name: "MX Master 3S")) == "logi_mx_master_3s")
+        #expect(DeviceKeyNormalizer.canonicalDeviceKey(for: DeviceInfo(id: "ble:2", name: "MX Master 3S for Mac")) == "logi_mx_master_3s")
+        #expect(DeviceKeyNormalizer.canonicalDeviceKey(for: DeviceInfo(id: "ble:3", name: "MX Anywhere 3S")) == "logi_mx_anywhere_3s")
+    }
+
+    @Test("DeviceTelemetryPolicy target backoff queries, clearTargetBackoff & suspend/resume dispatch")
+    func deviceTelemetryPolicyTargetBackoffAndSuspendResume() {
+        let policy = DeviceTelemetryPolicy(providerName: "Test")
+        let t0 = Date(timeIntervalSince1970: 1_765_020_000)
+
+        #expect(!policy.isTargetInSleepBackoff(targetKey: "slot1:rf"))
+        #expect(!policy.isTargetInContentionBackoff(targetKey: "slot1:rf"))
+        #expect(policy.peekCanPollActive(targetKey: "slot1:rf", nowUtc: t0))
+
+        policy.recordOutcome(lifecycleKey: "recv1", targetKey: "slot1:rf", nowUtc: t0, outcome: .asleepOrUnreachable)
+        #expect(policy.isTargetInSleepBackoff(targetKey: "slot1:rf"))
+        #expect(!policy.peekCanPollActive(targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(5)))
+        // peekCanPollActive must NOT increment cooldownSkips
+        #expect(policy.getSnapshot().cooldownSkips == 0)
+
+        // clearTargetBackoff with respectAntiSpamFloor honors 10s floor
+        policy.clearTargetBackoff(targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(2), respectAntiSpamFloor: true)
+        #expect(!policy.isTargetInSleepBackoff(targetKey: "slot1:rf"))
+        #expect(!policy.peekCanPollActive(targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(5)))
+        #expect(policy.peekCanPollActive(targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(10)))
+
+        // clearTargetBackoff without anti-spam floor clears immediately for instant Bolt link-up recovery
+        policy.recordOutcome(lifecycleKey: "recv1", targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(10), outcome: .busyContention)
+        #expect(policy.isTargetInContentionBackoff(targetKey: "slot1:rf"))
+        policy.clearTargetBackoff(targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(11))
+        #expect(!policy.isTargetInContentionBackoff(targetKey: "slot1:rf"))
+        #expect(policy.peekCanPollActive(targetKey: "slot1:rf", nowUtc: t0.addingTimeInterval(11)))
+
+        final class LifecycleProvider: DeviceProvider, HardwareTelemetryProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _suspended = 0
+            private var _resumed = 0
+            var suspended: Int { lock.withLock { _suspended } }
+            var resumed: Int { lock.withLock { _resumed } }
+            func pollDevices() async -> [DeviceInfo] { [] }
+            func getIoTelemetrySnapshot() -> ProviderIoSnapshot {
+                ProviderIoSnapshot(providerName: "LC", activeWrites: 0, passiveReads: 0, cooldownSkips: 0, negativeCacheSkips: 0, contentionYields: 0, sleepBackoffs: 0, timeouts: 0, writesByEndpoint: [:])
+            }
+            func notifyWakeOrHotPlug(nowUtc: Date) {}
+            func notifySystemSuspend() { lock.withLock { _suspended += 1 } }
+            func notifySystemResume(nowUtc: Date) { lock.withLock { _resumed += 1 } }
+        }
+
+        let lp = LifecycleProvider()
+        let monitor = DeviceMonitorService(providers: [lp], historyService: BatteryHistoryService(persistToDisk: false))
+        defer { monitor.stop() }
+        monitor.notifySystemSuspend(nowUtc: t0)
+        #expect(lp.suspended == 1 && lp.resumed == 0)
+        monitor.notifySystemResume(nowUtc: t0.addingTimeInterval(60))
+        #expect(lp.suspended == 1 && lp.resumed == 1)
+    }
+
+    @Test("Apple Continuity BLE steady-state burst emits once and formats diagnostic hex lazily")
+    func appleBleLazyHexAndBurstDeduplication() {
+        let bt = BluetoothBatteryProvider(enableBleScanner: false)
+        defer { bt.stop() }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value = 0
+            func inc() { lock.withLock { _value += 1 } }
+            var value: Int { lock.withLock { _value } }
+        }
+        let triggers = Counter()
+        bt.onPassiveBeaconStateChanged = { triggers.inc() }
+
+        // Ambient non-Proximity-Pairing frame (Apple Nearby Info 0x10) must be ignored cleanly
+        let ambient = Data([0x4C, 0x00, 0x10, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05] + [UInt8](repeating: 0, count: 22))
+        let base = Date(timeIntervalSince1970: 1_765_900_000)
+        bt.ingestManufacturerData(ambient, rssi: -45, nowUtc: base)
+        #expect(triggers.value == 0 && bt.getObservedAppleBeacons().isEmpty)
+
+        // 1,000 identical Proximity Pairing (0x07 0x19) AirPods Max frames -> strictly 1 first-seen event
+        let steadyPayload: [UInt8] = [
+            0x07, 0x19, 0x01, 0x0A, 0x20, 0x00, 0x0A, 0x80, 0x00, 0x10,
+            0x04, 0x43, 0x25, 0x10, 0x7C, 0x0C, 0x58, 0xBC, 0x2D, 0x21,
+            0xF0, 0xDA, 0xDE, 0x68, 0xB3, 0x19, 0x98
+        ]
+        let mfg = Data([0x4C, 0x00] + steadyPayload)
+        for i in 0..<1000 {
+            bt.ingestManufacturerData(mfg, rssi: -48, nowUtc: base.addingTimeInterval(Double(i) * 0.1))
+        }
+        #expect(triggers.value == 1)
+        let diag = bt.getObservedAppleBeacons()
+        #expect(diag.count == 1 && diag[0].contains("Raw=07-19-01-0A-20"))
+    }
+
+    @Test("IOKitHidTransport coalesces enumerations within TTL and clears on invalidateDeviceCache")
+    func ioKitHidTransportCoalesceAndInvalidate() {
+        final class ClockAndCount: @unchecked Sendable {
+            private let lock = NSLock()
+            var now = Date(timeIntervalSince1970: 1_765_910_000)
+            var walks = 0
+            func withLock<T>(_ body: (ClockAndCount) -> T) -> T { lock.withLock { body(self) } }
+        }
+        let cc = ClockAndCount()
+        let sample = [
+            HidDeviceDescriptor(devicePath: "iokit://logi", registryEntryId: 1, vendorId: 0x046D, productId: 0xC548, usagePage: 0xFF00, usage: 0x0002),
+            HidDeviceDescriptor(devicePath: "iokit://kc", registryEntryId: 2, vendorId: 0x3434, productId: 0xD030, usagePage: 0xFF60, usage: 0x0061)
+        ]
+        let transport = IOKitHidTransport(
+            coalesceInterval: 2.0,
+            nowProvider: { cc.withLock { $0.now } },
+            enumerator: {
+                cc.withLock { $0.walks += 1 }
+                return sample
+            }
+        )
+
+        #expect(transport.enumerateDevices(vendorId: 0x046D).count == 1)
+        #expect(transport.enumerateDevices(vendorId: 0x3434).count == 1)
+        #expect(transport.enumerateDevices(vendorId: 0x1532).isEmpty)
+        #expect(cc.withLock { $0.walks == 1 })
+
+        // Past 2s TTL triggers a fresh walk
+        cc.withLock { $0.now = $0.now.addingTimeInterval(2.5) }
+        #expect(transport.enumerateDevices(vendorId: nil).count == 2)
+        #expect(cc.withLock { $0.walks == 2 })
+
+        // Explicit invalidation forces immediate refresh even inside 2s window
+        transport.invalidateDeviceCache()
+        #expect(transport.enumerateDevices(vendorId: 0x046D).count == 1)
+        #expect(cc.withLock { $0.walks == 3 })
+    }
+
+    @Test("DeviceArtworkCache downscales images exceeding maxPixelSize while preserving aspect ratio")
+    func deviceArtworkCacheDownscales() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sab-art-scale-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let imgURL = tmpDir.appendingPathComponent("large.png")
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 800,
+            pixelsHigh: 400,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        let pngData = rep.representation(using: .png, properties: [:])!
+        try pngData.write(to: imgURL)
+
+        let cache = DeviceArtworkCache(cacheDirectory: tmpDir)
+        let scaled = cache.loadImage(from: imgURL, maxPixelSize: 200)
+        #expect(scaled != nil)
+        #expect(Int(scaled!.size.width) == 200 && Int(scaled!.size.height) == 100)
     }
 }

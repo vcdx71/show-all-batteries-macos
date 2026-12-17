@@ -154,10 +154,45 @@ public protocol HidTransport: Sendable {
 
 /// Real macOS `IOKit.hid` implementation. Opens devices non-exclusively (`kIOHIDOptionsTypeNone`)
 /// to coexist cleanly alongside Logi Options+, Razer Synapse, and Keychron Launcher.
-public final class IOKitHidTransport: HidTransport, Sendable {
+/// Coalesces parallel HID enumerations within a short 2 s window and caches per-attach
+/// `HidDeviceDescriptor` metadata by `IORegistryEntryID` so steady-state polls across
+/// Logitech, Razer, and Keychron share one `IOHIDManager` walk instead of three.
+public final class IOKitHidTransport: HidTransport, @unchecked Sendable {
     public static let shared = IOKitHidTransport()
+    public static let defaultCoalesceInterval: TimeInterval = 2.0
 
-    public init() {}
+    private let cacheLock = NSLock()
+    private let coalesceInterval: TimeInterval
+    private let nowProvider: @Sendable () -> Date
+    private let customEnumerator: (@Sendable () -> [HidDeviceDescriptor])?
+    private var cachedSnapshot: [HidDeviceDescriptor]?
+    private var cachedSnapshotUtc: Date = .distantPast
+    private var descriptorCacheByEntryId: [UInt64: HidDeviceDescriptor] = [:]
+
+    public init(coalesceInterval: TimeInterval = defaultCoalesceInterval) {
+        self.coalesceInterval = max(0, coalesceInterval)
+        self.nowProvider = Date.init
+        self.customEnumerator = nil
+    }
+
+    internal init(
+        coalesceInterval: TimeInterval = defaultCoalesceInterval,
+        nowProvider: @escaping @Sendable () -> Date = Date.init,
+        enumerator: @escaping @Sendable () -> [HidDeviceDescriptor]
+    ) {
+        self.coalesceInterval = max(0, coalesceInterval)
+        self.nowProvider = nowProvider
+        self.customEnumerator = enumerator
+    }
+
+    /// Immediately invalidates the short-lived `IOHIDManager` present-device coalesce cache
+    /// on USB/Bluetooth hot-plug or OS resume.
+    public func invalidateDeviceCache() {
+        cacheLock.withLock {
+            cachedSnapshot = nil
+            cachedSnapshotUtc = .distantPast
+        }
+    }
 
     public static func inputMonitoringAccessStatus() -> HidAccessStatus {
         switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
@@ -173,30 +208,77 @@ public final class IOKitHidTransport: HidTransport, Sendable {
     }
 
     public func enumerateDevices(vendorId: UInt16? = nil) -> [HidDeviceDescriptor] {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        if let vid = vendorId {
-            let matching: [String: Any] = [kIOHIDVendorIDKey as String: Int(vid)]
-            IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
-        } else {
-            IOHIDManagerSetDeviceMatching(manager, nil)
+        let snapshot = getPresentDescriptors()
+        guard let vid = vendorId else { return snapshot }
+        return snapshot.filter { $0.vendorId == vid }
+    }
+
+    private func getPresentDescriptors() -> [HidDeviceDescriptor] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+
+        let now = nowProvider()
+        if coalesceInterval > 0,
+           let cached = cachedSnapshot,
+           now.timeIntervalSince(cachedSnapshotUtc) < coalesceInterval {
+            return cached
         }
+
+        let fresh: [HidDeviceDescriptor]
+        if let customEnumerator {
+            fresh = customEnumerator().sorted { $0.devicePath < $1.devicePath }
+        } else {
+            fresh = enumerateAllFromIOKitLocked()
+        }
+
+        cachedSnapshot = fresh
+        cachedSnapshotUtc = nowProvider()
+        return fresh
+    }
+
+    private func enumerateAllFromIOKitLocked() -> [HidDeviceDescriptor] {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(manager, nil)
 
         // Open without seizing; enumeration works even without Input Monitoring permission
         _ = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
 
         guard let deviceSet = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
+            descriptorCacheByEntryId.removeAll(keepingCapacity: true)
             return []
         }
 
         var results: [HidDeviceDescriptor] = []
         results.reserveCapacity(deviceSet.count)
+        var activeEntryIds: Set<UInt64> = []
+        activeEntryIds.reserveCapacity(deviceSet.count)
+
         for device in deviceSet {
+            let service = IOHIDDeviceGetService(device)
+            var entryId: UInt64 = 0
+            if service != IO_OBJECT_NULL {
+                IORegistryEntryGetRegistryEntryID(service, &entryId)
+            }
+            if entryId != 0 {
+                activeEntryIds.insert(entryId)
+                if let cached = descriptorCacheByEntryId[entryId] {
+                    results.append(cached)
+                    continue
+                }
+            }
             if let desc = Self.makeDescriptor(from: device) {
-                if let vid = vendorId, desc.vendorId != vid { continue }
+                if entryId != 0 {
+                    descriptorCacheByEntryId[entryId] = desc
+                }
                 results.append(desc)
             }
         }
+
+        if descriptorCacheByEntryId.count > activeEntryIds.count {
+            descriptorCacheByEntryId = descriptorCacheByEntryId.filter { activeEntryIds.contains($0.key) }
+        }
+
         return results.sorted { $0.devicePath < $1.devicePath }
     }
 

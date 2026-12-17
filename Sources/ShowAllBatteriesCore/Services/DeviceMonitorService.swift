@@ -283,6 +283,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
         }
 
         activeProviders?.forEach { $0.setScanningPaused(true) }
+        notifyProvidersSystemSuspend()
         timerQueue.async { [weak self] in
             self?.pollTimer?.cancel()
             self?.pollTimer = nil
@@ -296,8 +297,9 @@ public final class DeviceMonitorService: @unchecked Sendable {
     /// and schedules ONE coalesced hardware rescan (`wakeRefreshDelay`, default 2 s) that absorbs
     /// duplicate wake notifications and post-wake USB/Bluetooth re-enumeration storms.
     public func notifySystemResume(nowUtc: Date = Date()) {
+        IOKitHidTransport.shared.invalidateDeviceCache()
         history.recordSystemResume(utcNow: nowUtc)
-        notifyProvidersWakeOrHotPlug(nowUtc: nowUtc)
+        notifyProvidersSystemResume(nowUtc: nowUtc)
 
         let (shouldSchedule, isStarted, paused, interval, activeProviders): (Bool, Bool, Bool, TimeInterval, [DeviceProvider]?) = lock.withLock {
             guard !stopped else { return (false, false, false, Self.backgroundPollInterval, nil) }
@@ -359,6 +361,7 @@ public final class DeviceMonitorService: @unchecked Sendable {
     }
 
     public func notifyHardwareChanged() {
+        IOKitHidTransport.shared.invalidateDeviceCache()
         notifyProvidersWakeOrHotPlug(nowUtc: Date())
         lock.lock()
         guard !stopped, !isSuspendedState else {
@@ -415,6 +418,24 @@ public final class DeviceMonitorService: @unchecked Sendable {
         activeProviders?.forEach { provider in
             if let telemetryProvider = provider as? HardwareTelemetryProvider {
                 telemetryProvider.notifyWakeOrHotPlug(nowUtc: nowUtc)
+            }
+        }
+    }
+
+    private func notifyProvidersSystemSuspend() {
+        let activeProviders = lock.withLock { providers }
+        activeProviders?.forEach { provider in
+            if let telemetryProvider = provider as? HardwareTelemetryProvider {
+                telemetryProvider.notifySystemSuspend()
+            }
+        }
+    }
+
+    private func notifyProvidersSystemResume(nowUtc: Date) {
+        let activeProviders = lock.withLock { providers }
+        activeProviders?.forEach { provider in
+            if let telemetryProvider = provider as? HardwareTelemetryProvider {
+                telemetryProvider.notifySystemResume(nowUtc: nowUtc)
             }
         }
     }

@@ -47,6 +47,7 @@ public final class DeviceArtworkCache: @unchecked Sendable {
         "purple": ColorGrade(shadow: (86, 74, 112), midtone: (168, 154, 194), highlight: (228, 222, 240), gamma: 1.0)
     ]
 
+    public static let defaultMaxDisplayPixelSize = 512
     public static let shared = DeviceArtworkCache()
 
     private let lock = NSLock()
@@ -103,9 +104,15 @@ public final class DeviceArtworkCache: @unchecked Sendable {
         return nil
     }
 
-    /// Loads and caches an `NSImage` for the given file URL, optionally converting to cool-slate grayscale for inactive devices.
-    public func loadImage(from url: URL, inactiveGrayscale: Bool = false) -> NSImage? {
-        let key = "\(url.path)|gray=\(inactiveGrayscale)"
+    /// Loads and caches an `NSImage` for the given file URL, optionally downscaling oversized artwork
+    /// (such as high-resolution Logi Options+ WebP renders) and/or converting to cool-slate grayscale.
+    public func loadImage(
+        from url: URL,
+        inactiveGrayscale: Bool = false,
+        maxPixelSize: Int? = defaultMaxDisplayPixelSize
+    ) -> NSImage? {
+        let effectiveMax = maxPixelSize.flatMap { $0 > 0 ? $0 : nil }
+        let key = "\(url.path)|gray=\(inactiveGrayscale)|max=\(effectiveMax ?? 0)"
         lock.lock()
         if let cached = imageCache[key] {
             lock.unlock()
@@ -113,7 +120,7 @@ public final class DeviceArtworkCache: @unchecked Sendable {
         }
         lock.unlock()
 
-        guard let cg = loadCGImage(from: url) else { return nil }
+        guard let cg = loadCGImage(from: url, maxPixelSize: effectiveMax) else { return nil }
         let finalCG = inactiveGrayscale ? (Self.applyCoolSlateGrayscale(to: cg) ?? cg) : cg
         let image = NSImage(cgImage: finalCG, size: NSSize(width: finalCG.width, height: finalCG.height))
 
@@ -247,8 +254,24 @@ public final class DeviceArtworkCache: @unchecked Sendable {
         return ctx.makeImage()
     }
 
-    private func loadCGImage(from url: URL) -> CGImage? {
+    private func loadCGImage(from url: URL, maxPixelSize: Int? = nil) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        if let maxPx = maxPixelSize,
+           maxPx > 0,
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           max(w, h) > maxPx {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return thumb
+            }
+        }
         return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 

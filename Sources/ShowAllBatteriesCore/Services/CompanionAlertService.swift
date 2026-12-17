@@ -26,6 +26,18 @@ public struct CompanionAlertError: Error, LocalizedError, Sendable {
 /// cleanly inside Show All Batteries' own settings while providing 1-click links to System Settings
 /// → Notifications and to launch each companion app.
 public final class MacCompanionNotificationBackend: CompanionNotificationBackend, @unchecked Sendable {
+    private struct RunningAppEntry: Sendable {
+        let lowerName: String
+        let lowerBundleId: String
+        let appBundlePath: String?
+    }
+
+    private static let processCacheTTL: TimeInterval = 30.0
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cachedRunningApps: [RunningAppEntry]?
+    private nonisolated(unsafe) static var cachedRunningAppsUtc: Date = .distantPast
+    private nonisolated(unsafe) static var cachedBundlePaths: [String: (path: String?, checkedUtc: Date)] = [:]
+
     private let lock = NSLock()
     private var mutedIds: Set<String>
     private let onMutedIdsChanged: @Sendable ([String]) -> Void
@@ -90,28 +102,27 @@ public final class MacCompanionNotificationBackend: CompanionNotificationBackend
             }
         }
 
+        let now = Date()
         if launchPath == nil {
             for bundleId in bundleIdentifiers {
-                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                if let path = Self.cachedApplicationPath(forBundleIdentifier: bundleId, now: now) {
                     found = true
-                    launchPath = url.path
+                    launchPath = path
                     break
                 }
             }
         }
 
         if !found && !processNameTokens.isEmpty {
-            let running = NSWorkspace.shared.runningApplications
+            let lowerTokens = processNameTokens.map { $0.lowercased() }
+            let running = Self.getRunningApplicationsSnapshot(now: now)
             for app in running {
-                let name = (app.localizedName ?? "").lowercased()
-                let bid = (app.bundleIdentifier ?? "").lowercased()
-                if processNameTokens.contains(where: { token in
-                    let t = token.lowercased()
-                    return name.contains(t) || bid.contains(t)
+                if lowerTokens.contains(where: { token in
+                    app.lowerName.contains(token) || app.lowerBundleId.contains(token)
                 }) {
                     found = true
-                    if launchPath == nil, let url = app.bundleURL, url.pathExtension == "app" {
-                        launchPath = url.path
+                    if launchPath == nil, let path = app.appBundlePath {
+                        launchPath = path
                     }
                     break
                 }
@@ -119,6 +130,50 @@ public final class MacCompanionNotificationBackend: CompanionNotificationBackend
         }
 
         return (found, launchPath)
+    }
+
+    private static func cachedApplicationPath(forBundleIdentifier bundleId: String, now: Date) -> String? {
+        let key = bundleId.lowercased()
+        if let entry = cacheLock.withLock({ cachedBundlePaths[key] }),
+           now.timeIntervalSince(entry.checkedUtc) < processCacheTTL {
+            return entry.path
+        }
+        let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)?.path
+        cacheLock.withLock {
+            cachedBundlePaths[key] = (resolved, now)
+        }
+        return resolved
+    }
+
+    private static func getRunningApplicationsSnapshot(now: Date) -> [RunningAppEntry] {
+        if let cached = cacheLock.withLock({ () -> [RunningAppEntry]? in
+            guard let list = cachedRunningApps,
+                  now.timeIntervalSince(cachedRunningAppsUtc) < processCacheTTL else {
+                return nil
+            }
+            return list
+        }) {
+            return cached
+        }
+
+        let snapshot: [RunningAppEntry] = NSWorkspace.shared.runningApplications.map { app in
+            let appPath: String? = if let url = app.bundleURL, url.pathExtension == "app" {
+                url.path
+            } else {
+                nil
+            }
+            return RunningAppEntry(
+                lowerName: (app.localizedName ?? "").lowercased(),
+                lowerBundleId: (app.bundleIdentifier ?? "").lowercased(),
+                appBundlePath: appPath
+            )
+        }
+
+        cacheLock.withLock {
+            cachedRunningApps = snapshot
+            cachedRunningAppsUtc = now
+        }
+        return snapshot
     }
 }
 

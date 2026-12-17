@@ -20,6 +20,7 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
     public static let defaultOfflineRetryInterval: TimeInterval = 120.0
     public static let defaultPairingRecheckInterval: TimeInterval = 600.0
     public static let defaultEmptyReceiverRecheckInterval: TimeInterval = 30.0
+    public static let defaultReceiverLinkCheckInterval: TimeInterval = DeviceTelemetryPolicy.defaultReceiverLocalInterval
     public static let defaultActiveInputWindow: TimeInterval = 15.0
     public static let defaultIdleSleepThreshold: TimeInterval = 90.0
     public static let defaultRfTimeoutMs: Int = 500
@@ -56,10 +57,12 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         var unifiedBatteryUnsupported = false
         var legacyBatteryFeatureIdx: UInt8?
         var lastIsOnline = false
+        var lastReceiverLinkOnline: Bool?
         var lastBatteryPercent: Int?
         var lastIsCharging = false
         var lastIsFull = false
         var lastNameCheckUtc: Date = .distantPast
+        var lastLinkCheckUtc: Date = .distantPast
         var lastRfPollUtc: Date = .distantPast
         var wasIdleSkipped = false
 
@@ -101,13 +104,22 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         public let signature: String?
         public let pid: UInt16?
         public let isSlotOccupied: Bool
+        public let isLinkOnline: Bool?
 
-        public init(name: String?, category: DeviceCategory?, signature: String?, pid: UInt16?, isSlotOccupied: Bool) {
+        public init(
+            name: String?,
+            category: DeviceCategory?,
+            signature: String?,
+            pid: UInt16?,
+            isSlotOccupied: Bool,
+            isLinkOnline: Bool? = nil
+        ) {
             self.name = name
             self.category = category
             self.signature = signature
             self.pid = pid
             self.isSlotOccupied = isSlotOccupied
+            self.isLinkOnline = isLinkOnline
         }
     }
 
@@ -119,6 +131,7 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
     private let pairingRecheckInterval: TimeInterval
     private let idleSleepThreshold: TimeInterval
     private let idleSecondsProvider: @Sendable (DeviceCategory) -> TimeInterval?
+    private let nowProvider: @Sendable () -> Date
     private let policy: DeviceTelemetryPolicy
     private let lock = NSLock()
     private var knownSlotDevices: [String: CachedSlotDevice] = [:]
@@ -133,7 +146,8 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         offlineRetryInterval: TimeInterval = defaultOfflineRetryInterval,
         pairingRecheckInterval: TimeInterval = defaultPairingRecheckInterval,
         idleSleepThreshold: TimeInterval = defaultIdleSleepThreshold,
-        idleSecondsProvider: @escaping @Sendable (DeviceCategory) -> TimeInterval? = SystemInputIdle.secondsSinceLastInput
+        idleSecondsProvider: @escaping @Sendable (DeviceCategory) -> TimeInterval? = SystemInputIdle.secondsSinceLastInput,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
     ) {
         self.transport = transport
         self.identityStore = identityStore
@@ -143,6 +157,7 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         self.pairingRecheckInterval = max(0, pairingRecheckInterval)
         self.idleSleepThreshold = max(0, idleSleepThreshold)
         self.idleSecondsProvider = idleSecondsProvider
+        self.nowProvider = nowProvider
         self.policy = DeviceTelemetryPolicy(
             providerName: "LogitechHidppProvider",
             dischargingInterval: max(0, dischargingPollInterval),
@@ -155,6 +170,9 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
     }
 
     public func notifyWakeOrHotPlug(nowUtc: Date) {
+        lock.withLock {
+            emptySlotCheckedUtc.removeAll(keepingCapacity: true)
+        }
         policy.resetBackoffs(nowUtc: nowUtc)
     }
 
@@ -165,7 +183,7 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
     public func pollDevices(forceRefresh: Bool) async -> [DeviceInfo] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                continuation.resume(returning: self.pollSync(now: Date(), forceRefresh: forceRefresh))
+                continuation.resume(returning: self.pollSync(now: self.nowProvider(), forceRefresh: forceRefresh))
             }
         }
     }
@@ -248,35 +266,65 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
 
                 for slot in UInt8(1)...maxSlots {
                     let slotKey = "\(receiverPrefix)#slot\(slot)"
+                    let rfTarget = "\(slotKey):rf"
                     let (cached, emptyChecked) = lock.withLock {
                         (knownSlotDevices[slotKey], emptySlotCheckedUtc[slotKey])
                     }
-                    let needPairing: Bool
-                    if supportsPairingTable {
-                        if let cached {
-                            needPairing = forceRefresh
-                                || !cached.hasResolvedName
-                                || now.timeIntervalSince(cached.lastNameCheckUtc) >= pairingRecheckInterval
-                        } else if let emptyChecked {
-                            needPairing = forceRefresh || now.timeIntervalSince(emptyChecked) >= effectiveEmptyRecheck
-                        } else {
-                            needPairing = true
-                        }
-                    } else {
-                        needPairing = false
-                    }
 
+                    let needPairing: Bool
                     let needRf: Bool
                     if let cached {
-                        needRf = shouldPollSlotRf(cached, now: now, forceRefresh: forceRefresh)
-                    } else if supportsPairingTable && !needPairing {
-                        // Confirmed empty slot within recheck window — zero I/O needed.
-                        needRf = false
-                    } else if !supportsPairingTable, let emptyChecked, !forceRefresh,
-                              now.timeIntervalSince(emptyChecked) < pairingRecheckInterval {
-                        needRf = false
+                        needRf = shouldPollSlotRf(cached, rfTarget: rfTarget, now: now, forceRefresh: forceRefresh)
+                        if supportsPairingTable {
+                            if forceRefresh
+                                || !cached.hasResolvedName
+                                || now.timeIntervalSince(cached.lastNameCheckUtc) >= pairingRecheckInterval {
+                                needPairing = true
+                            } else if connType == .logiBolt {
+                                let idle = idleSecondsProvider(cached.category)
+                                let hostIdle = idleSleepThreshold > 0 && idle != nil && idle! >= idleSleepThreshold
+                                if hostIdle && !(cached.lastIsOnline && cached.lastIsCharging) {
+                                    cached.wasIdleSkipped = true
+                                    needPairing = false
+                                } else {
+                                    let linkStale = now.timeIntervalSince(cached.lastLinkCheckUtc) >= Self.defaultReceiverLinkCheckInterval
+                                    let isOfflineOrLinkDown = !cached.lastIsOnline || cached.lastReceiverLinkOnline == false
+                                    let needsWakeOrContentionCheck = isOfflineOrLinkDown
+                                        || policy.isTargetInContentionBackoff(targetKey: rfTarget)
+                                    // On Logi Bolt, 0xB5 (0x50 + slot) is a 1-packet zero-RF receiver-local read
+                                    // reporting live encrypted link presence (bit 6: 0 = online, 1 = offline).
+                                    // Check it before any RF probe (zero-RF sleep gate) and every 15s while
+                                    // offline/asleep/in contention backoff while keeping idle and throttled-online
+                                    // ticks at 0 IOHIDDevice opens.
+                                    needPairing = (linkStale && (needsWakeOrContentionCheck || needRf))
+                                        || (cached.wasIdleSkipped && isOfflineOrLinkDown)
+                                }
+                            } else {
+                                needPairing = false
+                            }
+                        } else {
+                            needPairing = false
+                        }
                     } else {
-                        needRf = true
+                        if supportsPairingTable {
+                            if let emptyChecked {
+                                needPairing = forceRefresh || now.timeIntervalSince(emptyChecked) >= effectiveEmptyRecheck
+                            } else {
+                                needPairing = true
+                            }
+                        } else {
+                            needPairing = false
+                        }
+
+                        if supportsPairingTable && !needPairing {
+                            // Confirmed empty slot within recheck window — zero I/O needed.
+                            needRf = false
+                        } else if !supportsPairingTable, let emptyChecked, !forceRefresh,
+                                  now.timeIntervalSince(emptyChecked) < pairingRecheckInterval {
+                            needRf = false
+                        } else {
+                            needRf = true
+                        }
                     }
 
                     if needPairing || needRf {
@@ -288,8 +336,12 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                 if !anySlotNeedsIO {
                     for entry in slotPlan {
                         if let cached = entry.cached {
-                            policy.recordCooldownSkip()
-                            results.append(buildSlotDeviceInfo(cached, isOnline: cached.lastIsOnline, now: now))
+                            if cached.lastReceiverLinkOnline != false {
+                                policy.recordCooldownSkip()
+                            }
+                            let effectiveOnline = cached.lastReceiverLinkOnline ?? cached.lastIsOnline
+                            cached.lastIsOnline = effectiveOnline
+                            results.append(buildSlotDeviceInfo(cached, isOnline: effectiveOnline, now: now))
                         }
                     }
                     continue
@@ -298,7 +350,9 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                 guard let longSession = transport.openReadWrite(iface) else {
                     for entry in slotPlan {
                         if let cached = entry.cached {
-                            results.append(buildSlotDeviceInfo(cached, isOnline: cached.lastIsOnline, now: now))
+                            let effectiveOnline = cached.lastReceiverLinkOnline ?? cached.lastIsOnline
+                            cached.lastIsOnline = effectiveOnline
+                            results.append(buildSlotDeviceInfo(cached, isOnline: effectiveOnline, now: now))
                         }
                     }
                     continue
@@ -325,16 +379,14 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                 for entry in slotPlan {
                     if !entry.needPairing && !entry.needRf {
                         if let cached = entry.cached {
-                            policy.recordCooldownSkip()
-                            results.append(buildSlotDeviceInfo(cached, isOnline: cached.lastIsOnline, now: now))
+                            if cached.lastReceiverLinkOnline != false {
+                                policy.recordCooldownSkip()
+                            }
+                            let effectiveOnline = cached.lastReceiverLinkOnline ?? cached.lastIsOnline
+                            cached.lastIsOnline = effectiveOnline
+                            results.append(buildSlotDeviceInfo(cached, isOnline: effectiveOnline, now: now))
                         }
                         continue
-                    }
-                    if entry.needPairing {
-                        policy.recordActiveWrite(endpointTag: "hidpp_b5")
-                    }
-                    if entry.needRf {
-                        policy.recordActiveWrite(endpointTag: "hidpp_rf")
                     }
                     if let dev = querySlot(
                         longSession: longSession,
@@ -379,16 +431,62 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
             }
         }
 
-        return results
+        return Self.deduplicateSameIdDevices(results)
     }
 
-    private func shouldPollSlotRf(_ cached: CachedSlotDevice, now: Date, forceRefresh: Bool) -> Bool {
+    /// Merges duplicate receiver-slot entries sharing the same hardware serial signature (`DeviceInfo.id`),
+    /// preferring the active/charging slot while preserving last-known battery if the winner lacks one.
+    private static func deduplicateSameIdDevices(_ discovered: [DeviceInfo]) -> [DeviceInfo] {
+        guard discovered.count > 1 else { return discovered }
+
+        var indexById: [String: Int] = [:]
+        var merged: [DeviceInfo] = []
+        merged.reserveCapacity(discovered.count)
+
+        for var dev in discovered {
+            let key = dev.id.lowercased()
+            guard let existingIdx = indexById[key] else {
+                indexById[key] = merged.count
+                merged.append(dev)
+                continue
+            }
+
+            var existing = merged[existingIdx]
+            let newScore = slotPreferenceScore(dev)
+            let oldScore = slotPreferenceScore(existing)
+            if newScore > oldScore {
+                if dev.batteryPercent == nil, let prev = existing.batteryPercent {
+                    dev.batteryPercent = prev
+                }
+                merged[existingIdx] = dev
+            } else if existing.batteryPercent == nil, let incoming = dev.batteryPercent {
+                existing.batteryPercent = incoming
+                merged[existingIdx] = existing
+            }
+        }
+
+        return merged
+    }
+
+    private static func slotPreferenceScore(_ dev: DeviceInfo) -> Int {
+        let stateScore: Int = switch dev.state {
+        case .charging: 300
+        case .connected: 200
+        case .inactive: 50
+        }
+        return stateScore + (dev.batteryPercent != nil ? 40 : 0) - dev.sortPriority
+    }
+
+    private func shouldPollSlotRf(_ cached: CachedSlotDevice, rfTarget: String, now: Date, forceRefresh: Bool) -> Bool {
         if forceRefresh || cached.lastRfPollUtc == .distantPast {
             return true
         }
         // While plugged in & charging, keep polling on the shorter interval even if idle so
         // charging progress and Full Charge Notices stay accurate.
         if cached.lastIsOnline && cached.lastIsCharging {
+            if policy.isTargetInContentionBackoff(targetKey: rfTarget) {
+                return policy.peekCanPollActive(targetKey: rfTarget, nowUtc: now)
+            }
             return now.timeIntervalSince(cached.lastRfPollUtc) >= chargingPollInterval
         }
         let idle = idleSecondsProvider(cached.category)
@@ -397,6 +495,14 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         if idleSleepThreshold > 0, let idle, idle >= idleSleepThreshold {
             cached.wasIdleSkipped = true
             return false
+        }
+        // Zero-RF sleep gate: wait for the receiver-local Bolt 0xB5 link-presence check to report link-up.
+        if cached.lastReceiverLinkOnline == false {
+            return false
+        }
+        // Bounded companion-app contention backoff (15s -> 30s -> 60s cap) when Bolt receiver link is online.
+        if policy.isTargetInContentionBackoff(targetKey: rfTarget) {
+            return policy.peekCanPollActive(targetKey: rfTarget, nowUtc: now)
         }
         if !cached.lastIsOnline {
             if cached.wasIdleSkipped {
@@ -447,7 +553,9 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         needPairingRead: Bool,
         needRfPoll: Bool
     ) -> DeviceInfo? {
-        let slotKey = "\(receiverPath.lowercased())#slot\(slot)"
+        let lifecycleKey = receiverPath.lowercased()
+        let slotKey = "\(lifecycleKey)#slot\(slot)"
+        let rfTarget = "\(slotKey):rf"
         lock.lock()
         var cached = knownSlotDevices[slotKey]
         lock.unlock()
@@ -455,15 +563,27 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         var effectiveNeedRf = needRfPoll
 
         if needPairingRead, let shortSession, connType == .logiBolt || connType == .logiUnifying {
+            policy.recordActiveWrite(endpointTag: "hidpp_b5")
+            let existingResolvedSig = (cached?.hasResolvedName == true) ? cached?.deviceSignature : nil
             var pairing = connType == .logiBolt
-                ? Self.tryReadBoltPairingInfo(shortSession: shortSession, longSession: longSession, slot: slot)
+                ? Self.tryReadBoltPairingInfo(
+                    shortSession: shortSession,
+                    longSession: longSession,
+                    slot: slot,
+                    existingResolvedSignature: existingResolvedSig
+                )
                 : Self.tryReadUnifyingPairingInfo(shortSession: shortSession, longSession: longSession, slot: slot)
 
             // Confirm `0x08` (unoccupied) once on slot 1 or any previously-known occupied slot so a
             // leftover `10 FF 8F 83 B5 08 00` error frame from another slot/app never hides a paired mouse.
             if let p = pairing, !p.isSlotOccupied, (cached != nil || slot == 1) {
                 pairing = connType == .logiBolt
-                    ? Self.tryReadBoltPairingInfo(shortSession: shortSession, longSession: longSession, slot: slot)
+                    ? Self.tryReadBoltPairingInfo(
+                        shortSession: shortSession,
+                        longSession: longSession,
+                        slot: slot,
+                        existingResolvedSignature: existingResolvedSig
+                    )
                     : Self.tryReadUnifyingPairingInfo(shortSession: shortSession, longSession: longSession, slot: slot)
             }
 
@@ -473,8 +593,12 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                     knownSlotDevices.removeValue(forKey: slotKey)
                     emptySlotCheckedUtc[slotKey] = now
                     lock.unlock()
+                    policy.clearTargetBackoff(targetKey: rfTarget, nowUtc: now)
                     return nil
                 }
+
+                let wasOffline = cached.map { !$0.lastIsOnline } ?? false
+                let wasLinkDown = cached?.lastReceiverLinkOnline == false
 
                 if let existing = cached,
                    let newSig = pairing.signature, !newSig.isEmpty,
@@ -490,11 +614,13 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                     existing.unifiedBatteryUnsupported = false
                     existing.legacyBatteryFeatureIdx = nil
                     existing.lastIsOnline = false
+                    existing.lastReceiverLinkOnline = nil
                     existing.lastBatteryPercent = nil
                     existing.lastIsCharging = false
                     existing.lastIsFull = false
                     existing.lastRfPollUtc = .distantPast
                     existing.wasIdleSkipped = false
+                    policy.clearTargetBackoff(targetKey: rfTarget, nowUtc: now)
                     effectiveNeedRf = true
                 }
 
@@ -512,13 +638,33 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                 if let name = pairing.name, Self.isValidDeviceName(name) {
                     target.name = name
                     target.hasResolvedName = true
+                    target.lastNameCheckUtc = now
+                } else if !target.hasResolvedName, let pid = target.devicePid {
+                    let catalogVariant = HardwareIdentityCatalog.resolveLogitech(pid: pid, extModel: target.extendedModel)
+                    if let displayName = catalogVariant?.displayModelName, Self.isValidDeviceName(displayName) {
+                        target.name = displayName
+                        target.hasResolvedName = true
+                        target.lastNameCheckUtc = now
+                    }
                 }
                 if let cat = pairing.category {
                     target.category = cat
                     target.hasResolvedCategory = true
                 }
-                target.lastNameCheckUtc = now
+                if let linkOnline = pairing.isLinkOnline {
+                    target.lastReceiverLinkOnline = linkOnline
+                }
+                target.lastLinkCheckUtc = now
+                if target.hasResolvedName && target.lastNameCheckUtc == .distantPast {
+                    target.lastNameCheckUtc = now
+                }
                 if isNewlyDiscovered {
+                    effectiveNeedRf = true
+                }
+                // Instant wake recovery: when Bolt receiver link flips to online after wireless sleep,
+                // immediately clear any lingering sleep backoff so battery refreshes without waiting.
+                if pairing.isLinkOnline == true && (wasOffline || wasLinkDown || policy.isTargetInSleepBackoff(targetKey: rfTarget)) {
+                    policy.clearTargetBackoff(targetKey: rfTarget, nowUtc: now)
                     effectiveNeedRf = true
                 }
                 lock.lock()
@@ -528,12 +674,25 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
             }
         }
 
+        // Zero-RF sleep gate: when Bolt receiver confirms slot radio link is currently disconnected/asleep
+        // (bit 6 = 1), skip wireless RF probing completely without stalling on a 500 ms timeout.
+        if let existing = cached, existing.lastReceiverLinkOnline == false {
+            existing.lastIsOnline = false
+            existing.wasIdleSkipped = false
+            return buildSlotDeviceInfo(existing, isOnline: false, now: now)
+        }
+
         if !effectiveNeedRf {
             if let existing = cached {
-                return buildSlotDeviceInfo(existing, isOnline: existing.lastIsOnline, now: now)
+                let effectiveOnline = existing.lastReceiverLinkOnline ?? existing.lastIsOnline
+                existing.lastIsOnline = effectiveOnline
+                policy.recordCooldownSkip()
+                return buildSlotDeviceInfo(existing, isOnline: effectiveOnline, now: now)
             }
             return nil
         }
+
+        policy.recordActiveWrite(endpointTag: "hidpp_rf")
 
         // Fast-path steady-state poll using cached battery feature index
         var isOnline = false
@@ -554,7 +713,7 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         }
 
         if !isOnline {
-            let allowRetry = forceRefresh || (cached?.lastIsOnline == true)
+            let allowRetry = forceRefresh || (cached?.lastIsOnline == true && cached?.lastReceiverLinkOnline == nil)
             var ping = Self.hidppRequest(
                 session: longSession,
                 devIdx: slot,
@@ -573,11 +732,34 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
                     timeoutMs: Self.defaultRfTimeoutMs
                 )
             }
-            isOnline = !Self.isHidppError(ping)
+            isOnline = Self.isHidppPingAlive(ping, devIdx: slot)
         }
 
         if !isOnline {
             if let existing = cached {
+                // If the Bolt receiver's own link register confirms the peripheral IS encrypted & online,
+                // an RF miss is HID++ bus/companion contention — keep it Connected with cached battery
+                // and retry on bounded 15s -> 30s -> 60s contention backoff.
+                if existing.lastReceiverLinkOnline == true {
+                    policy.recordOutcome(
+                        lifecycleKey: lifecycleKey,
+                        targetKey: rfTarget,
+                        nowUtc: now,
+                        outcome: .busyContention
+                    )
+                    existing.lastIsOnline = true
+                    existing.lastRfPollUtc = now
+                    existing.wasIdleSkipped = false
+                    return buildSlotDeviceInfo(existing, isOnline: true, now: now)
+                }
+
+                policy.recordTimeout()
+                policy.recordOutcome(
+                    lifecycleKey: lifecycleKey,
+                    targetKey: rfTarget,
+                    nowUtc: now,
+                    outcome: .asleepOrUnreachable
+                )
                 existing.lastIsOnline = false
                 existing.lastRfPollUtc = now
                 existing.wasIdleSkipped = false
@@ -689,6 +871,20 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
             slotCache.lastBatteryPercent = batteryPct
             slotCache.lastIsCharging = isCharging
             slotCache.lastIsFull = isFull
+            policy.recordOutcome(
+                lifecycleKey: lifecycleKey,
+                targetKey: rfTarget,
+                nowUtc: now,
+                outcome: .success,
+                isCharging: isCharging
+            )
+        } else if slotCache.lastReceiverLinkOnline == true {
+            policy.recordOutcome(
+                lifecycleKey: lifecycleKey,
+                targetKey: rfTarget,
+                nowUtc: now,
+                outcome: .busyContention
+            )
         }
 
         return buildSlotDeviceInfo(slotCache, isOnline: true, now: now)
@@ -933,9 +1129,15 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         return (pct, charging, status == 0x03)
     }
 
-    public static func parseBoltPairingInfoResponse(_ infoResp: [UInt8]) -> (category: DeviceCategory?, signature: String, wpid: UInt16)? {
+    public static func parseBoltPairingInfoResponse(
+        _ infoResp: [UInt8]
+    ) -> (category: DeviceCategory?, signature: String, wpid: UInt16, isLinkOnline: Bool)? {
         guard infoResp.count >= 12 else { return nil }
+        // Bolt 0xB5 (0x50 + slot) byte 5:
+        //   bits 0..3 = device_type (1=keyboard, 2=mouse, 3=numpad, 4=presenter, 8=trackball, 9=touchpad)
+        //   bit 6 (0x40) = LINK_NOT_ESTABLISHED (0 = encrypted radio link active, 1 = link disconnected/asleep)
         let kindCode = infoResp[5] & 0x0F
+        let isLinkOnline = (infoResp[5] & 0x40) == 0
         let category: DeviceCategory? = switch kindCode {
         case 0x01, 0x03: .keyboard
         case 0x02, 0x04, 0x08, 0x09: .mouse
@@ -946,12 +1148,21 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
             format: "%04X:%02X%02X%02X%02X",
             wpid, infoResp[8], infoResp[9], infoResp[10], infoResp[11]
         )
-        return (category, signature, wpid)
+        return (category, signature, wpid, isLinkOnline)
     }
 
     public static func isHidppError(_ resp: [UInt8]?) -> Bool {
         guard let resp, resp.count >= 5 else { return true }
         return resp[2] == 0xFF || resp[2] == 0x8F
+    }
+
+    /// Returns `true` if a HID++ 2.0 ping response proves the wireless peripheral itself is awake over radio.
+    /// A 20-byte HID++ 2.0 protocol error (`0x11 <slot> 0xFF`, e.g. `ERR_BUSY`) originates from the
+    /// peripheral itself (unlike receiver-generated 7-byte `0x10 <slot> 0x8F` radio-unreachable errors).
+    public static func isHidppPingAlive(_ resp: [UInt8]?, devIdx: UInt8) -> Bool {
+        if !isHidppError(resp) { return true }
+        guard let resp, resp.count >= 5 else { return false }
+        return resp[0] == 0x11 && resp[1] == devIdx && resp[2] == 0xFF
     }
 
     private static func queryDeviceName(session: HidDeviceSession, devIdx: UInt8, cache: CachedSlotDevice?) -> String? {
@@ -1127,7 +1338,8 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
     private static func tryReadBoltPairingInfo(
         shortSession: HidDeviceSession,
         longSession: HidDeviceSession,
-        slot: UInt8
+        slot: UInt8,
+        existingResolvedSignature: String? = nil
     ) -> ReceiverPairingInfo? {
         let pairSubReg = 0x50 &+ slot
         var (infoResp, infoErr) = queryReceiverLongRegister(
@@ -1149,10 +1361,31 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         }
 
         if infoErr == 0x08 {
-            return ReceiverPairingInfo(name: nil, category: nil, signature: nil, pid: nil, isSlotOccupied: false)
+            return ReceiverPairingInfo(
+                name: nil,
+                category: nil,
+                signature: nil,
+                pid: nil,
+                isSlotOccupied: false,
+                isLinkOnline: false
+            )
         }
         guard let infoResp, let parsed = parseBoltPairingInfoResponse(infoResp) else {
             return nil
+        }
+
+        // Skip multi-packet 0x60 + slot ASCII name reads when we already resolved the name for this exact serial.
+        if let existingSig = existingResolvedSignature,
+           !existingSig.isEmpty,
+           existingSig.caseInsensitiveCompare(parsed.signature) == .orderedSame {
+            return ReceiverPairingInfo(
+                name: nil,
+                category: parsed.category,
+                signature: parsed.signature,
+                pid: parsed.wpid != 0 ? parsed.wpid : nil,
+                isSlotOccupied: true,
+                isLinkOnline: parsed.isLinkOnline
+            )
         }
 
         var category = parsed.category
@@ -1201,7 +1434,8 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
             category: category,
             signature: parsed.signature,
             pid: parsed.wpid != 0 ? parsed.wpid : nil,
-            isSlotOccupied: true
+            isSlotOccupied: true,
+            isLinkOnline: parsed.isLinkOnline
         )
     }
 
@@ -1294,7 +1528,7 @@ public final class LogitechHidppProvider: DeviceProvider, HardwareTelemetryProvi
         p2: UInt8,
         timeoutMs: Int = defaultRfTimeoutMs
     ) -> [UInt8]? {
-        session.drainInput(maxPackets: 8)
+        session.drainInput(maxPackets: 16)
         let funcAndSw = (funcId & 0xF0) | nextSwId()
 
         var req = [UInt8](repeating: 0, count: 20)

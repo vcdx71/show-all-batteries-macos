@@ -62,10 +62,19 @@ public struct ProviderIoSnapshot: Sendable, Equatable {
 }
 
 /// Optional protocol implemented by hardware providers to expose runtime I/O telemetry
-/// for `--diag` and to reset bounded sleep/contention backoffs cleanly on OS wake or hot-plug.
+/// for `--diag` and to reset bounded sleep/contention backoffs cleanly on OS wake, suspend, or hot-plug.
 public protocol HardwareTelemetryProvider: Sendable {
     func getIoTelemetrySnapshot() -> ProviderIoSnapshot
     func notifyWakeOrHotPlug(nowUtc: Date)
+    func notifySystemSuspend()
+    func notifySystemResume(nowUtc: Date)
+}
+
+public extension HardwareTelemetryProvider {
+    func notifySystemSuspend() {}
+    func notifySystemResume(nowUtc: Date) {
+        notifyWakeOrHotPlug(nowUtc: nowUtc)
+    }
 }
 
 /// Shared "Principle 0" hardware stewardship policy owned centrally across all device providers:
@@ -255,6 +264,45 @@ public final class DeviceTelemetryPolicy: @unchecked Sendable {
     public func recordTimeout(count: Int64 = 1) {
         guard count > 0 else { return }
         lock.withLock { timeouts += count }
+    }
+
+    /// Returns `true` if `targetKey` is currently in bounded wireless sleep backoff.
+    public func isTargetInSleepBackoff(targetKey: String) -> Bool {
+        let key = targetKey.lowercased()
+        return lock.withLock { (schedules[key]?.consecutiveSleep ?? 0) > 0 }
+    }
+
+    /// Returns `true` if `targetKey` is currently in bounded companion-app contention backoff.
+    public func isTargetInContentionBackoff(targetKey: String) -> Bool {
+        let key = targetKey.lowercased()
+        return lock.withLock { (schedules[key]?.consecutiveContention ?? 0) > 0 }
+    }
+
+    /// Non-mutating check of whether `targetKey` is eligible to poll at `nowUtc` (does not increment `cooldownSkips`).
+    public func peekCanPollActive(targetKey: String, nowUtc: Date) -> Bool {
+        let key = targetKey.lowercased()
+        return lock.withLock {
+            guard let state = schedules[key] else { return true }
+            return nowUtc >= state.nextAllowedUtc
+        }
+    }
+
+    /// Clears sleep/contention backoff for a single target when a zero-RF receiver-local link register
+    /// (such as Logi Bolt `0xB5 0x50+slot` bit 6) authoritatively confirms the peripheral just woke up.
+    public func clearTargetBackoff(targetKey: String, nowUtc: Date, respectAntiSpamFloor: Bool = false) {
+        let key = targetKey.lowercased()
+        lock.withLock {
+            guard var state = schedules[key] else { return }
+            state.consecutiveContention = 0
+            state.consecutiveSleep = 0
+            if respectAntiSpamFloor && state.lastAttemptUtc != .distantPast {
+                let floorTime = state.lastAttemptUtc.addingTimeInterval(antiSpamFloor)
+                state.nextAllowedUtc = max(floorTime, nowUtc)
+            } else {
+                state.nextAllowedUtc = nowUtc
+            }
+            schedules[key] = state
+        }
     }
 
     /// Resets bounded sleep & contention backoffs on OS wake or USB/Bluetooth hot-plug so devices

@@ -395,6 +395,7 @@ final class InlineBatteryStripController: NSObject {
     private var isLightMenuBar = false
     private var isHovered = false
     private var isHiddenByFullscreen = false
+    private var fullscreenEvalQueued = false
     private var lastItems: [InlineStripChipItem] = []
     private var lastTotalActiveCount = 0
     private var lastRenderSignature = ""
@@ -457,8 +458,19 @@ final class InlineBatteryStripController: NSObject {
     }
 
     func refreshFullscreenState() {
-        guard isEnabled else { return }
+        guard isEnabled, (autoHideInFullscreen || isHiddenByFullscreen) else { return }
         evaluateFullscreenAndPosition()
+    }
+
+    private func scheduleFullscreenEvaluation() {
+        guard isEnabled, (autoHideInFullscreen || isHiddenByFullscreen), !fullscreenEvalQueued else { return }
+        fullscreenEvalQueued = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.fullscreenEvalQueued = false
+            guard self.isEnabled else { return }
+            self.evaluateFullscreenAndPosition()
+        }
     }
 
     func close() {
@@ -532,14 +544,14 @@ final class InlineBatteryStripController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshFullscreenState() }
+            Task { @MainActor in self?.scheduleFullscreenEvaluation() }
         })
         workspaceObservers.append(wsCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshFullscreenState() }
+            Task { @MainActor in self?.scheduleFullscreenEvaluation() }
         })
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -567,6 +579,7 @@ final class InlineBatteryStripController: NSObject {
         lastRenderSignature = ""
         isHovered = false
         isHiddenByFullscreen = false
+        fullscreenEvalQueued = false
     }
 
     private func refreshHostingView() {
@@ -620,7 +633,13 @@ final class InlineBatteryStripController: NSObject {
             targetX = defaultRightAnchor
         }
         let targetY = vf.maxY - height - Self.topBelowMenuBarGap
-        panel.setFrame(NSRect(x: targetX.rounded(), y: targetY.rounded(), width: width, height: height), display: true)
+        let targetFrame = NSRect(x: targetX.rounded(), y: targetY.rounded(), width: width, height: height)
+        if abs(panel.frame.origin.x - targetFrame.origin.x) > 0.5
+            || abs(panel.frame.origin.y - targetFrame.origin.y) > 0.5
+            || abs(panel.frame.width - targetFrame.width) > 0.5
+            || abs(panel.frame.height - targetFrame.height) > 0.5 {
+            panel.setFrame(targetFrame, display: true)
+        }
     }
 
     private func applyDraggedX(_ proposedX: CGFloat) {

@@ -62,7 +62,7 @@ struct DeviceDetailView: View {
             }
             .onAppear {
                 isEditingAlias = false
-                store.reloadDetailCompanionSources(for: device)
+                store.reloadDetailCompanionSources(for: device, ifUnloadedOnly: true)
                 if scrollToCompanionAlerts {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                         withAnimation(.easeOut(duration: 0.25)) {
